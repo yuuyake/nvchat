@@ -1,8 +1,10 @@
-import json
+cat << 'EOF' > ~/nvchat/nvchat_cli/tools.py
+import base64
 import os
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import time
 import urllib.error
@@ -10,6 +12,8 @@ import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
 from pathlib import Path
+
+from .config import SCREENS_DIR
 
 SESSION_DIR = Path("/tmp/nvchat_sessions")
 IGNORE_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".mypy_cache"}
@@ -20,7 +24,77 @@ READ_ONLY_TOOLS = {
     "grep_search",
     "web_search",
     "web_fetch",
+    "screen_info",
 }
+
+KEYSYM_ALIASES = {
+    "enter": "Return",
+    "return": "Return",
+    "esc": "Escape",
+    "escape": "Escape",
+    "tab": "Tab",
+    "space": "space",
+    "backspace": "BackSpace",
+    "delete": "Delete",
+    "del": "Delete",
+    "up": "Up",
+    "down": "Down",
+    "left": "Left",
+    "right": "Right",
+    "home": "Home",
+    "end": "End",
+    "pageup": "Prior",
+    "pagedown": "Next",
+    "win": "Super_L",
+    "super": "Super_L",
+    "cmd": "Super_L",
+    "meta": "Super_L",
+    "ctrl": "Control_L",
+    "alt": "Alt_L",
+    "shift": "Shift_L",
+}
+
+
+def _normalize_hotkey(combo: str) -> str:
+    parts = [p.strip() for p in combo.split("+") if p.strip()]
+    mapped = []
+    for p in parts:
+        low = p.lower()
+        if low in ("ctrl", "control"):
+            mapped.append("ctrl")
+        elif low == "alt":
+            mapped.append("alt")
+        elif low == "shift":
+            mapped.append("shift")
+        elif low in ("super", "win", "cmd", "meta"):
+            mapped.append("super")
+        else:
+            mapped.append(KEYSYM_ALIASES.get(low, p))
+    return "+".join(mapped)
+
+
+def _image_dimensions(path: Path) -> tuple[int, int]:
+    data = path.read_bytes()
+    # PNG
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+        w, h = struct.unpack(">II", data[16:24])
+        return w, h
+    # JPEG
+    if data[:2] == b"\xff\xd8":
+        i = 2
+        while i + 9 < len(data):
+            if data[i] != 0xFF:
+                i += 1
+                continue
+            marker = data[i + 1]
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3):
+                h, w = struct.unpack(">HH", data[i + 5 : i + 9])
+                return w, h
+            if i + 4 >= len(data):
+                break
+            seg_len = struct.unpack(">H", data[i + 2 : i + 4])[0]
+            i += 2 + max(seg_len, 2)
+    return 0, 0
 
 
 class _TextExtractor(HTMLParser):
@@ -65,8 +139,7 @@ class _TextExtractor(HTMLParser):
     def get_text(self) -> str:
         raw = "".join(self.parts)
         lines = [" ".join(ln.split()) for ln in raw.splitlines()]
-        clean = [ln for ln in lines if ln]
-        return "\n".join(clean)
+        return "\n".join(ln for ln in lines if ln)
 
 
 class _DuckDuckGoParser(HTMLParser):
@@ -106,8 +179,72 @@ TOOL_DEFINITIONS = [
     {
         "type": "function",
         "function": {
+            "name": "screen_info",
+            "description": "Get desktop resolution, current cursor (x, y) position, active window title, and list of open windows with geometries.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "screen_capture",
+            "description": "Take a screenshot of the user's Linux Mint desktop so you can visually see everything on screen, read UI elements, and determine exact (x, y) pixel coordinates.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "active_window_only": {
+                        "type": "boolean",
+                        "description": "Capture only the focused window instead of the full desktop (default false).",
+                    }
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mouse_control",
+            "description": "Move the mouse cursor, click, double-click, right-click, drag, or scroll at desktop (x, y) pixel coordinates.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["move", "click", "double_click", "right_click", "middle_click", "drag", "scroll"],
+                    },
+                    "x": {"type": "integer", "description": "Target X pixel coordinate."},
+                    "y": {"type": "integer", "description": "Target Y pixel coordinate."},
+                    "to_x": {"type": "integer", "description": "Destination X coordinate (for drag)."},
+                    "to_y": {"type": "integer", "description": "Destination Y coordinate (for drag)."},
+                    "direction": {"type": "string", "enum": ["up", "down", "left", "right"], "description": "Scroll direction."},
+                    "amount": {"type": "integer", "description": "Scroll ticks (default 4)."},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "keyboard_control",
+            "description": "Type text or press keys/hotkeys (e.g. 'Return', 'ctrl+l', 'ctrl+c', 'alt+Tab', 'Super_L') on the desktop.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["type", "key"]},
+                    "text": {"type": "string", "description": "Text string to type (when action='type')."},
+                    "keys": {"type": "string", "description": "Key or hotkey combo like 'Return', 'ctrl+c', 'alt+Tab' (when action='key')."},
+                    "delay_ms": {"type": "integer", "description": "Delay between keystrokes in ms (default 12)."},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "bash",
-            "description": "Execute a bash command in the current working directory on Linux Mint. Use for git, apt/system inspection, running tests, scripts, etc.",
+            "description": "Execute a bash command in the current working directory on Linux Mint.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -122,7 +259,7 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "open_terminal",
-            "description": "Open a new visible Linux Mint desktop terminal window (gnome-terminal, mate-terminal, xfce4-terminal, etc.), optionally running a command inside it.",
+            "description": "Open a new visible Linux Mint desktop terminal window, optionally running a command.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -138,18 +275,14 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "terminal_session",
-            "description": "Manage persistent background shell sessions (uses tmux if installed, otherwise background log-backed processes). Great for dev servers, watchers, or multi-step shells.",
+            "description": "Manage persistent background shell sessions (tmux or background logs).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["start", "send", "read", "list", "kill"],
-                        "description": "Session operation.",
-                    },
-                    "session_id": {"type": "string", "description": "Short alphanumeric session name (e.g. 'devserver')."},
-                    "command": {"type": "string", "description": "Command to start with or send to the session."},
-                    "lines": {"type": "integer", "description": "Number of recent output lines to read (default 80)."},
+                    "action": {"type": "string", "enum": ["start", "send", "read", "list", "kill"]},
+                    "session_id": {"type": "string", "description": "Short session name."},
+                    "command": {"type": "string", "description": "Command to run or send."},
+                    "lines": {"type": "integer", "description": "Lines to read (default 80)."},
                 },
                 "required": ["action"],
             },
@@ -159,12 +292,10 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "browser_open",
-            "description": "Open a URL in the user's Linux Mint desktop web browser.",
+            "description": "Open a URL in the Linux Mint desktop browser.",
             "parameters": {
                 "type": "object",
-                "properties": {
-                    "url": {"type": "string", "description": "Full http:// or https:// URL to open."},
-                },
+                "properties": {"url": {"type": "string"}},
                 "required": ["url"],
             },
         },
@@ -177,8 +308,8 @@ TOOL_DEFINITIONS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Search query."},
-                    "limit": {"type": "integer", "description": "Max results (default 6)."},
+                    "query": {"type": "string"},
+                    "limit": {"type": "integer"},
                 },
                 "required": ["query"],
             },
@@ -192,8 +323,8 @@ TOOL_DEFINITIONS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "url": {"type": "string", "description": "URL to fetch."},
-                    "render_js": {"type": "boolean", "description": "Try headless Chrome/Chromium DOM dump if installed."},
+                    "url": {"type": "string"},
+                    "render_js": {"type": "boolean"},
                 },
                 "required": ["url"],
             },
@@ -207,9 +338,9 @@ TOOL_DEFINITIONS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "File path."},
-                    "start_line": {"type": "integer", "description": "1-based start line (default 1)."},
-                    "end_line": {"type": "integer", "description": "1-based end line (default 250)."},
+                    "path": {"type": "string"},
+                    "start_line": {"type": "integer"},
+                    "end_line": {"type": "integer"},
                 },
                 "required": ["path"],
             },
@@ -219,12 +350,12 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "write_file",
-            "description": "Create or overwrite a file with new content.",
+            "description": "Create or overwrite a file.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Target file path."},
-                    "content": {"type": "string", "description": "Full file content."},
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
                 },
                 "required": ["path", "content"],
             },
@@ -234,13 +365,13 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "edit_file",
-            "description": "Replace an exact substring in a file (must match uniquely).",
+            "description": "Replace an exact unique substring in a file.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Target file path."},
-                    "old_text": {"type": "string", "description": "Exact existing snippet to replace."},
-                    "new_text": {"type": "string", "description": "Replacement text."},
+                    "path": {"type": "string"},
+                    "old_text": {"type": "string"},
+                    "new_text": {"type": "string"},
                 },
                 "required": ["path", "old_text", "new_text"],
             },
@@ -250,12 +381,12 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "list_files",
-            "description": "List files and directories under a path (skips .git/node_modules/__pycache__).",
+            "description": "List files and directories under a path.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Directory path (default '.')."},
-                    "max_depth": {"type": "integer", "description": "Max folder depth (default 3)."},
+                    "path": {"type": "string"},
+                    "max_depth": {"type": "integer"},
                 },
             },
         },
@@ -264,12 +395,12 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "grep_search",
-            "description": "Search for a regex or text pattern across files in a directory.",
+            "description": "Search for a regex or text pattern across files.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "pattern": {"type": "string", "description": "Regex or text pattern."},
-                    "path": {"type": "string", "description": "Directory or file path (default '.')."},
+                    "pattern": {"type": "string"},
+                    "path": {"type": "string"},
                 },
                 "required": ["pattern"],
             },
@@ -282,14 +413,16 @@ class ToolExecutor:
     def __init__(self, cwd: Path) -> None:
         self.cwd = cwd
         self._bg_procs: dict[str, dict] = {}
+        self.pending_image: dict | None = None
         SESSION_DIR.mkdir(parents=True, exist_ok=True)
+        SCREENS_DIR.mkdir(parents=True, exist_ok=True)
 
     def _resolve(self, p: str) -> Path:
         path = Path(p).expanduser()
         return path if path.is_absolute() else (self.cwd / path).resolve()
 
     def execute(self, name: str, args: dict) -> tuple[bool, str, str]:
-        """Returns (ok, summary, detailed_output_for_model)."""
+        self.pending_image = None
         try:
             fn = getattr(self, f"_tool_{name}", None)
             if not fn:
@@ -298,40 +431,216 @@ class ToolExecutor:
         except Exception as e:
             return False, f"{type(e).__name__}: {e}", f"Tool error ({name}): {e}"
 
+    def _desktop_metrics(self) -> dict:
+        info = {"resolution": "unknown", "cursor": "unknown", "active_window": "unknown", "windows": ""}
+        if shutil.which("xdotool"):
+            g = subprocess.run(["xdotool", "getdisplaygeometry"], capture_output=True, text=True)
+            if g.returncode == 0:
+                parts = g.stdout.strip().split()
+                if len(parts) == 2:
+                    info["resolution"] = f"{parts[0]}x{parts[1]}"
+            m = subprocess.run(["xdotool", "getmouselocation"], capture_output=True, text=True)
+            if m.returncode == 0:
+                info["cursor"] = m.stdout.strip()
+            w = subprocess.run(["xdotool", "getactivewindow", "getwindowname"], capture_output=True, text=True)
+            if w.returncode == 0:
+                info["active_window"] = w.stdout.strip()
+        if shutil.which("wmctrl"):
+            wl = subprocess.run(["wmctrl", "-lG"], capture_output=True, text=True)
+            if wl.returncode == 0:
+                info["windows"] = wl.stdout.strip()
+        return info
+
+    def _tool_screen_info(self, _args: dict) -> tuple[bool, str, str]:
+        if not shutil.which("xdotool") and not shutil.which("wmctrl"):
+            return False, "Missing xdotool/wmctrl", "Install desktop tools: sudo apt install -y xdotool wmctrl scrot"
+        m = self._desktop_metrics()
+        out = (
+            f"Resolution: {m['resolution']}\n"
+            f"Cursor: {m['cursor']}\n"
+            f"Active Window: {m['active_window']}\n"
+        )
+        if m["windows"]:
+            out += f"\nOpen Windows (id desktop x y w h host title):\n{m['windows']}"
+        return True, f"{m['resolution']} · {m['active_window'][:36]}", out
+
+    def _tool_screen_capture(self, args: dict) -> tuple[bool, str, str]:
+        active_only = bool(args.get("active_window_only", False))
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        jpg_path = SCREENS_DIR / f"screen_{ts}.jpg"
+        png_path = SCREENS_DIR / f"screen_{ts}.png"
+        out_path: Path | None = None
+
+        session_type = os.environ.get("XDG_SESSION_TYPE", "").lower()
+
+        if session_type == "wayland" and shutil.which("grim"):
+            res = subprocess.run(["grim", str(png_path)], capture_output=True, text=True)
+            if res.returncode == 0 and png_path.exists():
+                out_path = png_path
+
+        if out_path is None and shutil.which("scrot"):
+            cmd = ["scrot", "-o", "-q", "82"]
+            if active_only:
+                cmd.append("-u")
+            cmd.append(str(jpg_path))
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode == 0 and jpg_path.exists():
+                out_path = jpg_path
+
+        if out_path is None and shutil.which("import"):
+            target = "root"
+            if active_only and shutil.which("xdotool"):
+                wid = subprocess.run(["xdotool", "getactivewindow"], capture_output=True, text=True)
+                if wid.returncode == 0 and wid.stdout.strip():
+                    target = wid.stdout.strip()
+            res = subprocess.run(["import", "-window", target, "-quality", "82", str(jpg_path)], capture_output=True, text=True)
+            if res.returncode == 0 and jpg_path.exists():
+                out_path = jpg_path
+
+        if out_path is None and shutil.which("gnome-screenshot"):
+            cmd = ["gnome-screenshot", "-f", str(png_path)]
+            if active_only:
+                cmd.append("-w")
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode == 0 and png_path.exists():
+                out_path = png_path
+
+        if out_path is None:
+            return (
+                False,
+                "No screenshot tool found",
+                "Could not capture desktop. Install scrot & xdotool: sudo apt install -y scrot xdotool wmctrl",
+            )
+
+        w, h = _image_dimensions(out_path)
+        mime = "image/jpeg" if out_path.suffix == ".jpg" else "image/png"
+        b64 = base64.b64encode(out_path.read_bytes()).decode("ascii")
+        self.pending_image = {
+            "url": f"data:{mime};base64,{b64}",
+            "path": str(out_path),
+            "width": w,
+            "height": h,
+        }
+        metrics = self._desktop_metrics()
+        dim_str = f"{w}x{h}" if w and h else metrics["resolution"]
+        summary = f"Captured {dim_str} ({out_path.stat().st_size // 1024} KB)"
+        detail = (
+            f"Captured desktop screenshot to {out_path} ({dim_str}).\n"
+            f"Screen resolution: {metrics['resolution']}\n"
+            f"Cursor: {metrics['cursor']}\n"
+            f"Active window: {metrics['active_window']}"
+        )
+        return True, summary, detail
+
+    def _tool_mouse_control(self, args: dict) -> tuple[bool, str, str]:
+        if not shutil.which("xdotool"):
+            return False, "xdotool not installed", "Run: sudo apt install -y xdotool"
+
+        action = args["action"]
+        x = args.get("x")
+        y = args.get("y")
+
+        cmd = ["xdotool"]
+        if x is not None and y is not None:
+            cmd += ["mousemove", "--sync", str(int(x)), str(int(y))]
+
+        if action == "move":
+            if x is None or y is None:
+                return False, "Missing x,y", "move requires x and y coordinates."
+        elif action == "click":
+            cmd += ["click", "1"]
+        elif action == "double_click":
+            cmd += ["click", "--repeat", "2", "--delay", "80", "1"]
+        elif action == "right_click":
+            cmd += ["click", "3"]
+        elif action == "middle_click":
+            cmd += ["click", "2"]
+        elif action == "drag":
+            to_x = args.get("to_x")
+            to_y = args.get("to_y")
+            if x is None or y is None or to_x is None or to_y is None:
+                return False, "Missing drag coords", "drag requires x, y, to_x, to_y."
+            cmd = [
+                "xdotool",
+                "mousemove", "--sync", str(int(x)), str(int(y)),
+                "mousedown", "1",
+                "sleep", "0.1",
+                "mousemove", "--sync", str(int(to_x)), str(int(to_y)),
+                "mouseup", "1",
+            ]
+        elif action == "scroll":
+            direction = (args.get("direction") or "down").lower()
+            amount = max(1, min(int(args.get("amount", 4)), 30))
+            btn_map = {"up": "4", "down": "5", "left": "6", "right": "7"}
+            btn = btn_map.get(direction, "5")
+            cmd += ["click", "--repeat", str(amount), "--delay", "30", btn]
+        else:
+            return False, f"Unknown mouse action: {action}", "Invalid action."
+
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        if res.returncode != 0:
+            return False, "xdotool failed", res.stderr.strip() or "Failed to run xdotool."
+        time.sleep(0.2)
+        loc = subprocess.run(["xdotool", "getmouselocation"], capture_output=True, text=True).stdout.strip()
+        return True, f"{action} @ ({x},{y})" if x is not None else action, f"Executed {action}. Current {loc}"
+
+    def _tool_keyboard_control(self, args: dict) -> tuple[bool, str, str]:
+        if not shutil.which("xdotool"):
+            return False, "xdotool not installed", "Run: sudo apt install -y xdotool"
+
+        action = args["action"]
+        if action == "type":
+            text = args.get("text", "")
+            delay_ms = max(1, min(int(args.get("delay_ms", 12)), 200))
+            res = subprocess.run(
+                ["xdotool", "type", "--clearmodifiers", "--delay", str(delay_ms), "--", text],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if res.returncode != 0:
+                return False, "Typing failed", res.stderr.strip()
+            time.sleep(0.15)
+            return True, f"Typed {len(text)} chars", f"Typed text ({len(text)} characters)."
+
+        if action == "key":
+            raw_keys = args.get("keys", "").strip()
+            if not raw_keys:
+                return False, "Missing keys", "Provide 'keys' string."
+            norm = _normalize_hotkey(raw_keys)
+            res = subprocess.run(
+                ["xdotool", "key", "--clearmodifiers", norm],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if res.returncode != 0:
+                return False, f"Key '{norm}' failed", res.stderr.strip()
+            time.sleep(0.2)
+            return True, f"Pressed {norm}", f"Pressed key combination: {norm}"
+
+        return False, f"Unknown keyboard action: {action}", "Invalid action."
+
     def _tool_bash(self, args: dict) -> tuple[bool, str, str]:
         cmd = args["command"]
         timeout = min(int(args.get("timeout", 60)), 300)
         t0 = time.monotonic()
-        res = subprocess.run(
-            ["bash", "-lc", cmd],
-            cwd=str(self.cwd),
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
+        res = subprocess.run(["bash", "-lc", cmd], cwd=str(self.cwd), capture_output=True, text=True, timeout=timeout)
         dt = time.monotonic() - t0
-        out = ""
-        if res.stdout:
-            out += res.stdout
+        out = res.stdout or ""
         if res.stderr:
             out += ("\n[stderr]\n" if out else "[stderr]\n") + res.stderr
         out = out.strip() or "(no output)"
         if len(out) > 16000:
             out = out[:16000] + "\n...[truncated]..."
-        lines = len(out.splitlines())
-        ok = res.returncode == 0
-        summary = f"exit {res.returncode} · {lines} lines ({dt:.2f}s)"
-        return ok, summary, out
+        return res.returncode == 0, f"exit {res.returncode} · {len(out.splitlines())} lines ({dt:.2f}s)", out
 
     def _tool_open_terminal(self, args: dict) -> tuple[bool, str, str]:
         cmd = (args.get("command") or "").strip()
         target_cwd = str(self._resolve(args.get("cwd", ".")))
         keep_open = args.get("keep_open", True)
         title = args.get("title") or "nvchat terminal"
-
-        shell_cmd = ""
-        if cmd:
-            shell_cmd = f"{cmd}; exec bash" if keep_open else cmd
+        shell_cmd = (f"{cmd}; exec bash" if keep_open else cmd) if cmd else ""
 
         candidates = [
             ("gnome-terminal", lambda: ["gnome-terminal", f"--working-directory={target_cwd}", "--title", title] + (["--", "bash", "-lc", shell_cmd] if shell_cmd else [])),
@@ -343,121 +652,77 @@ class ToolExecutor:
             ("konsole", lambda: ["konsole", "--workdir", target_cwd] + (["-e", "bash", "-lc", shell_cmd] if shell_cmd else [])),
             ("x-terminal-emulator", lambda: ["x-terminal-emulator"] + (["-e", f"bash -lc {shlex.quote(shell_cmd)}"] if shell_cmd else [])),
         ]
-
         for bin_name, build_cmd in candidates:
             if shutil.which(bin_name):
-                argv = build_cmd()
-                proc = subprocess.Popen(
-                    argv,
-                    cwd=target_cwd,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
+                proc = subprocess.Popen(build_cmd(), cwd=target_cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
                 return True, f"Launched {bin_name} (pid {proc.pid})", f"Opened new {bin_name} window (pid {proc.pid}) in {target_cwd}."
-
-        return False, "No desktop terminal emulator found", "Error: Could not find gnome-terminal, mate-terminal, xfce4-terminal, tilix, kitty, alacritty, or konsole."
+        return False, "No terminal emulator found", "Install gnome-terminal, mate-terminal, or xfce4-terminal."
 
     def _tool_terminal_session(self, args: dict) -> tuple[bool, str, str]:
         action = args["action"]
         sid = re.sub(r"[^a-zA-Z0-9_-]", "", args.get("session_id") or "default")
         tmux_name = f"nvchat_{sid}"
-        has_tmux = shutil.which("tmux") is not None
-
-        if has_tmux:
+        if shutil.which("tmux"):
             if action == "start":
                 cmd = args.get("command") or "bash"
                 subprocess.run(["tmux", "kill-session", "-t", tmux_name], capture_output=True)
-                res = subprocess.run(
-                    ["tmux", "new-session", "-d", "-s", tmux_name, "-c", str(self.cwd), "bash", "-lc", f"{cmd}; exec bash"],
-                    capture_output=True,
-                    text=True,
-                )
+                res = subprocess.run(["tmux", "new-session", "-d", "-s", tmux_name, "-c", str(self.cwd), "bash", "-lc", f"{cmd}; exec bash"], capture_output=True, text=True)
                 if res.returncode != 0:
                     return False, "tmux start failed", res.stderr.strip()
                 time.sleep(0.3)
                 cap = subprocess.run(["tmux", "capture-pane", "-t", tmux_name, "-p"], capture_output=True, text=True)
-                return True, f"Started tmux session '{sid}'", cap.stdout.strip() or f"Session '{sid}' started."
-
+                return True, f"Started tmux '{sid}'", cap.stdout.strip() or f"Session '{sid}' started."
             if action == "send":
-                cmd = args.get("command", "")
-                res = subprocess.run(["tmux", "send-keys", "-t", tmux_name, cmd, "C-m"], capture_output=True, text=True)
+                res = subprocess.run(["tmux", "send-keys", "-t", tmux_name, args.get("command", ""), "C-m"], capture_output=True, text=True)
                 if res.returncode != 0:
                     return False, f"Session '{sid}' not found", res.stderr.strip()
                 time.sleep(0.4)
                 cap = subprocess.run(["tmux", "capture-pane", "-t", tmux_name, "-p"], capture_output=True, text=True)
-                return True, f"Sent command to '{sid}'", cap.stdout.strip() or "(sent)"
-
+                return True, f"Sent to '{sid}'", cap.stdout.strip() or "(sent)"
             if action == "read":
                 n = int(args.get("lines", 80))
                 res = subprocess.run(["tmux", "capture-pane", "-t", tmux_name, "-p", "-S", f"-{n}"], capture_output=True, text=True)
-                if res.returncode != 0:
-                    return False, f"Session '{sid}' not found", res.stderr.strip()
-                return True, f"Read '{sid}'", res.stdout.strip() or "(empty)"
-
+                return (res.returncode == 0), f"Read '{sid}'", res.stdout.strip() or res.stderr.strip() or "(empty)"
             if action == "list":
                 res = subprocess.run(["tmux", "list-sessions"], capture_output=True, text=True)
                 out = "\n".join(ln for ln in res.stdout.splitlines() if "nvchat_" in ln) or "(no active nvchat tmux sessions)"
                 return True, "Listed sessions", out
-
             if action == "kill":
                 res = subprocess.run(["tmux", "kill-session", "-t", tmux_name], capture_output=True, text=True)
-                return res.returncode == 0, f"Killed '{sid}'", res.stderr.strip() or f"Killed session '{sid}'."
+                return res.returncode == 0, f"Killed '{sid}'", res.stderr.strip() or f"Killed '{sid}'."
 
-        # Pure-Python background log-backed fallback when tmux is not installed
         log_path = SESSION_DIR / f"{sid}.log"
         if action == "start":
             cmd = args.get("command") or "sleep 3600"
-            if sid in self._bg_procs and self._bg_procs[sid]["proc"].poll() is None:
-                self._bg_procs[sid]["proc"].terminate()
             fh = open(log_path, "w", encoding="utf-8")
-            proc = subprocess.Popen(
-                ["bash", "-lc", cmd],
-                cwd=str(self.cwd),
-                stdin=subprocess.PIPE,
-                stdout=fh,
-                stderr=subprocess.STDOUT,
-                text=True,
-                start_new_session=True,
-            )
+            proc = subprocess.Popen(["bash", "-lc", cmd], cwd=str(self.cwd), stdin=subprocess.PIPE, stdout=fh, stderr=subprocess.STDOUT, text=True, start_new_session=True)
             self._bg_procs[sid] = {"proc": proc, "log": log_path, "fh": fh}
             time.sleep(0.3)
-            out = log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
-            return True, f"Started bg session '{sid}' (pid {proc.pid})", out or f"Started pid {proc.pid}"
-
+            return True, f"Started bg '{sid}' (pid {proc.pid})", log_path.read_text(encoding="utf-8", errors="replace")[-4000:] or f"Started pid {proc.pid}"
         if action == "send":
             entry = self._bg_procs.get(sid)
             if not entry or entry["proc"].poll() is not None:
-                return False, f"Session '{sid}' not running", "Session is not active (install tmux for full interactive PTY sessions)."
+                return False, f"'{sid}' not running", "Session not active."
             entry["proc"].stdin.write(args.get("command", "") + "\n")
             entry["proc"].stdin.flush()
             time.sleep(0.3)
-            out = entry["log"].read_text(encoding="utf-8", errors="replace")[-4000:]
-            return True, f"Sent input to '{sid}'", out or "(sent)"
-
+            return True, f"Sent to '{sid}'", entry["log"].read_text(encoding="utf-8", errors="replace")[-4000:] or "(sent)"
         if action == "read":
             if not log_path.exists():
-                return False, f"No log for '{sid}'", "Session not found."
+                return False, f"No log for '{sid}'", "Not found."
             lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
-            n = int(args.get("lines", 80))
-            return True, f"Read '{sid}'", "\n".join(lines[-n:]) or "(empty)"
-
+            return True, f"Read '{sid}'", "\n".join(lines[-int(args.get("lines", 80)):]) or "(empty)"
         if action == "list":
-            rows = []
-            for k, v in self._bg_procs.items():
-                status = "running" if v["proc"].poll() is None else f"exited({v['proc'].returncode})"
-                rows.append(f"{k}: pid={v['proc'].pid} [{status}]")
-            return True, "Listed bg sessions", "\n".join(rows) or "(no active background sessions)"
-
+            rows = [f"{k}: pid={v['proc'].pid} [{'running' if v['proc'].poll() is None else 'exited'}]" for k, v in self._bg_procs.items()]
+            return True, "Listed bg sessions", "\n".join(rows) or "(none)"
         if action == "kill":
             entry = self._bg_procs.pop(sid, None)
             if not entry:
-                return False, f"Session '{sid}' not found", "Not found."
+                return False, "Not found", "Session not found."
             entry["proc"].terminate()
             entry["fh"].close()
             return True, f"Killed '{sid}'", f"Terminated '{sid}'."
-
-        return False, f"Unknown action: {action}", "Invalid action."
+        return False, "Unknown action", "Invalid action."
 
     def _tool_browser_open(self, args: dict) -> tuple[bool, str, str]:
         url = args["url"].strip()
@@ -465,26 +730,17 @@ class ToolExecutor:
             url = "https://" + url
         for browser in ("xdg-open", "firefox", "google-chrome", "chromium", "brave-browser"):
             if shutil.which(browser):
-                proc = subprocess.Popen(
-                    [browser, url],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-                return True, f"Opened in {browser} (pid {proc.pid})", f"Opened {url} in desktop browser via {browser}."
+                proc = subprocess.Popen([browser, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                return True, f"Opened in {browser} (pid {proc.pid})", f"Opened {url} via {browser}."
         return False, "No browser opener found", "Could not find xdg-open or a desktop browser."
 
     def _tool_web_search(self, args: dict) -> tuple[bool, str, str]:
         query = args["query"].strip()
         limit = min(int(args.get("limit", 6)), 12)
         url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote_plus(query)
-        req = urllib.request.Request(
-            url,
-            headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"},
-        )
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"})
         with urllib.request.urlopen(req, timeout=15) as resp:
             html = resp.read().decode("utf-8", errors="replace")
-
         parser = _DuckDuckGoParser()
         parser.feed(html)
         results = parser.results[:limit]
@@ -494,50 +750,36 @@ class ToolExecutor:
         for i, r in enumerate(results, 1):
             href = r["url"]
             if "uddg=" in href:
-                qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
-                href = qs.get("uddg", [href])[0]
+                href = urllib.parse.parse_qs(urllib.parse.urlparse(href).query).get("uddg", [href])[0]
             lines.append(f"{i}. {r['title'].strip()}\n   URL: {href}\n   {r['snippet'].strip()}")
-        out = "\n\n".join(lines)
-        return True, f"Found {len(results)} results", out
+        return True, f"Found {len(results)} results", "\n\n".join(lines)
 
     def _tool_web_fetch(self, args: dict) -> tuple[bool, str, str]:
         url = args["url"].strip()
         if not url.startswith(("http://", "https://")):
             url = "https://" + url
-
         html = ""
         if args.get("render_js"):
             for chrome in ("google-chrome", "chromium", "chromium-browser"):
                 if shutil.which(chrome):
-                    res = subprocess.run(
-                        [chrome, "--headless", "--disable-gpu", "--dump-dom", url],
-                        capture_output=True,
-                        text=True,
-                        timeout=20,
-                    )
+                    res = subprocess.run([chrome, "--headless", "--disable-gpu", "--dump-dom", url], capture_output=True, text=True, timeout=20)
                     if res.returncode == 0 and res.stdout:
                         html = res.stdout
                         break
-
         if not html:
-            req = urllib.request.Request(
-                url,
-                headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"},
-            )
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"})
             with urllib.request.urlopen(req, timeout=20) as resp:
                 ctype = resp.headers.get("Content-Type", "")
                 raw = resp.read(500_000).decode("utf-8", errors="replace")
                 if "json" in ctype or "text/plain" in ctype:
                     return True, f"Fetched {len(raw)} chars", raw[:14000]
                 html = raw
-
-        extractor = _TextExtractor()
-        extractor.feed(html)
-        text = extractor.get_text()
-        links = extractor.links[:15]
+        ext = _TextExtractor()
+        ext.feed(html)
+        text = ext.get_text()
         out = text[:12000]
-        if links:
-            out += "\n\n[Top Links]\n" + "\n".join(f"- {lbl}: {href}" for lbl, href in links)
+        if ext.links[:15]:
+            out += "\n\n[Top Links]\n" + "\n".join(f"- {lbl}: {href}" for lbl, href in ext.links[:15])
         return True, f"Fetched {len(text)} chars", out or "(empty page)"
 
     def _tool_read_file(self, args: dict) -> tuple[bool, str, str]:
@@ -548,32 +790,28 @@ class ToolExecutor:
         start = max(1, int(args.get("start_line", 1)))
         end = min(len(lines), int(args.get("end_line", start + 249)))
         numbered = [f"{i:4d} │ {lines[i - 1]}" for i in range(start, end + 1)]
-        out = "\n".join(numbered) or "(empty file)"
-        return True, f"Read lines {start}-{end} of {len(lines)}", out
+        return True, f"Read lines {start}-{end} of {len(lines)}", "\n".join(numbered) or "(empty file)"
 
     def _tool_write_file(self, args: dict) -> tuple[bool, str, str]:
         p = self._resolve(args["path"])
         p.parent.mkdir(parents=True, exist_ok=True)
         content = args["content"]
         p.write_text(content, encoding="utf-8")
-        lines = len(content.splitlines())
-        return True, f"Wrote {p.name} ({lines} lines)", f"Successfully wrote {p} ({lines} lines)."
+        return True, f"Wrote {p.name} ({len(content.splitlines())} lines)", f"Wrote {p}."
 
     def _tool_edit_file(self, args: dict) -> tuple[bool, str, str]:
         p = self._resolve(args["path"])
         if not p.is_file():
             return False, f"Not found: {p}", f"File does not exist: {p}"
         raw = p.read_text(encoding="utf-8", errors="replace")
-        old_t = args["old_text"]
-        new_t = args["new_text"]
-        count = raw.count(old_t)
-        if count == 0:
-            return False, "old_text not found", f"Error: old_text not found in {p}."
-        if count > 1:
-            return False, f"Ambiguous ({count} matches)", f"Error: old_text matched {count} times; provide more context."
-        updated = raw.replace(old_t, new_t, 1)
-        p.write_text(updated, encoding="utf-8")
-        return True, f"Edited {p.name}", f"Successfully updated {p}."
+        old_t, new_t = args["old_text"], args["new_text"]
+        cnt = raw.count(old_t)
+        if cnt == 0:
+            return False, "old_text not found", f"old_text not found in {p}."
+        if cnt > 1:
+            return False, f"Ambiguous ({cnt} matches)", f"old_text matched {cnt} times."
+        p.write_text(raw.replace(old_t, new_t, 1), encoding="utf-8")
+        return True, f"Edited {p.name}", f"Updated {p}."
 
     def _tool_list_files(self, args: dict) -> tuple[bool, str, str]:
         root = self._resolve(args.get("path", "."))
@@ -584,9 +822,8 @@ class ToolExecutor:
         base_parts = len(root.parts)
         for cur, dirs, files in os.walk(root):
             cur_p = Path(cur)
-            depth = len(cur_p.parts) - base_parts
             dirs[:] = sorted(d for d in dirs if d not in IGNORE_DIRS)
-            if depth >= max_depth:
+            if len(cur_p.parts) - base_parts >= max_depth:
                 dirs[:] = []
             rel_dir = cur_p.relative_to(root)
             prefix = "" if str(rel_dir) == "." else f"{rel_dir}/"
@@ -595,32 +832,25 @@ class ToolExecutor:
             for f in sorted(files):
                 items.append(f"{prefix}{f}")
             if len(items) >= 250:
-                items.append("...(truncated at 250 entries)")
+                items.append("...(truncated)")
                 break
-        return True, f"{len(items)} entries", "\n".join(items) or "(empty directory)"
+        return True, f"{len(items)} entries", "\n".join(items) or "(empty)"
 
     def _tool_grep_search(self, args: dict) -> tuple[bool, str, str]:
         pattern = args["pattern"]
         root = self._resolve(args.get("path", "."))
         if shutil.which("rg"):
-            res = subprocess.run(
-                ["rg", "-n", "--max-count", "80", pattern, str(root)],
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
+            res = subprocess.run(["rg", "-n", "--max-count", "80", pattern, str(root)], capture_output=True, text=True, timeout=15)
             out = res.stdout.strip() or "(no matches)"
             return True, f"{len(out.splitlines())} matches" if out != "(no matches)" else "0 matches", out[:12000]
-
         rx = re.compile(pattern)
         hits: list[str] = []
-        files_to_scan = [root] if root.is_file() else []
+        scan = [root] if root.is_file() else []
         if root.is_dir():
             for cur, dirs, files in os.walk(root):
                 dirs[:] = [d for d in dirs if d not in IGNORE_DIRS]
-                for f in files:
-                    files_to_scan.append(Path(cur) / f)
-        for fp in files_to_scan:
+                scan.extend(Path(cur) / f for f in files)
+        for fp in scan:
             try:
                 text = fp.read_text(encoding="utf-8", errors="ignore")
             except OSError:
@@ -632,6 +862,5 @@ class ToolExecutor:
                         break
             if len(hits) >= 80:
                 break
-        out = "\n".join(hits) or "(no matches)"
-        return True, f"{len(hits)} matches", out
-      
+        return True, f"{len(hits)} matches", "\n".join(hits) or "(no matches)"
+EOF
