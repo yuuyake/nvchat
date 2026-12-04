@@ -1,3 +1,4 @@
+cat << 'EOF' > ~/nvchat/nvchat_cli/config.py
 import getpass
 import json
 import os
@@ -10,12 +11,15 @@ DEFAULT_TIERS = {
     "router": "nvidia/nemotron-3.5-bolt-e4b",
     "fast": "nvidia/nemotron-3.5-lightning-30b-a3b",
     "smart": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "vision": "nvidia/nemotron-3.5-super-vl-120b-a12b",
     "heavy": "qwen/qwen3-coder-480b-a35b-instruct",
 }
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "nvchat"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 HISTORY_FILE = CONFIG_DIR / "history"
+SESSIONS_DIR = CONFIG_DIR / "sessions"
+SCREENS_DIR = Path("/tmp/nvchat_screens")
 
 
 def load_config() -> dict:
@@ -75,4 +79,4 @@ def get_api_key(cfg: dict, force_prompt: bool = False, required: bool = True) ->
         save_config(cfg)
         print(f"Saved key to {CONFIG_FILE} (chmod 600).")
     return key
-  
+EOF
