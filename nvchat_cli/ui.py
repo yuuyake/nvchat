@@ -1,3 +1,4 @@
+cat << 'EOF' > ~/nvchat/nvchat_cli/ui.py
 import difflib
 import os
 import re
@@ -13,9 +14,7 @@ IS_TTY = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
 RESET = "\033[0m" if IS_TTY else ""
 BOLD = "\033[1m" if IS_TTY else ""
 DIM = "\033[2m" if IS_TTY else ""
-ITALIC = "\033[3m" if IS_TTY else ""
 
-# Claude-Code-inspired palette (coral/orange accent + clean cyan/green/gray)
 ORANGE = "\033[38;5;209m" if IS_TTY else ""
 CYAN = "\033[38;5;81m" if IS_TTY else ""
 GREEN = "\033[38;5;114m" if IS_TTY else ""
@@ -51,13 +50,7 @@ def short_model(model_id: str) -> str:
 
 def get_git_branch(cwd: Path) -> str:
     try:
-        res = subprocess.run(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-            cwd=str(cwd),
-            capture_output=True,
-            text=True,
-            timeout=1,
-        )
+        res = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=str(cwd), capture_output=True, text=True, timeout=1)
         if res.returncode == 0:
             return res.stdout.strip()
     except Exception:
@@ -76,14 +69,12 @@ def draw_box(lines: list[str], border_color: str = ORANGE, title: str = "") -> N
     inner = w - 4
     if title:
         t_vis = visible_len(title)
-        top = f"{border_color}╭─ {title} " + "─" * max(1, w - 5 - t_vis) + f"╮{RESET}"
+        print(f"{border_color}╭─ {title} " + "─" * max(1, w - 5 - t_vis) + f"╮{RESET}")
     else:
-        top = f"{border_color}╭" + "─" * (w - 2) + f"╮{RESET}"
-    print(top)
+        print(f"{border_color}╭" + "─" * (w - 2) + f"╮{RESET}")
     for line in lines:
         vlen = visible_len(line)
         if vlen > inner:
-            # Truncate visible chars safely when no mid-line truncation breaks too much
             plain = strip_ansi(line)
             line = plain[: inner - 1] + "…"
             vlen = len(line)
@@ -92,7 +83,7 @@ def draw_box(lines: list[str], border_color: str = ORANGE, title: str = "") -> N
     print(f"{border_color}╰" + "─" * (w - 2) + f"╯{RESET}")
 
 
-def print_banner(router_mode: str, tiers: dict[str, str], active_model: str, cwd: Path, yolo: bool) -> None:
+def print_banner(router_mode: str, tiers: dict[str, str], active_model: str, cwd: Path, yolo: bool, session_id: str) -> None:
     branch = get_git_branch(cwd)
     branch_txt = f" {GRAY}({CYAN}{branch}{GRAY}){RESET}" if branch else ""
     perm_txt = f"{RED}YOLO (auto-approve){RESET}" if yolo else f"{GREEN}Interactive Guard{RESET}"
@@ -101,21 +92,22 @@ def print_banner(router_mode: str, tiers: dict[str, str], active_model: str, cwd
         route_txt = (
             f"{YELLOW}⚡ AUTO{RESET}  "
             f"{GRAY}fast:{RESET}{CYAN}{short_model(tiers['fast'])}{RESET} "
-            f"{GRAY}│ smart:{RESET}{GREEN}{short_model(tiers['smart'])}{RESET}"
+            f"{GRAY}│ smart/vl:{RESET}{GREEN}{short_model(tiers['smart'])}{RESET}"
         )
-    elif router_mode in ("fast", "smart", "heavy"):
+    elif router_mode in ("fast", "smart", "heavy", "vision"):
         route_txt = f"{CYAN}{router_mode.upper()}{RESET} → {GREEN}{short_model(tiers[router_mode])}{RESET}"
     else:
         route_txt = f"{CYAN}MANUAL{RESET} → {GREEN}{short_model(active_model)}{RESET}"
 
     lines = [
-        f"{ORANGE}{BOLD}✻ nvchat{RESET}  {WHITE}Agentic Terminal AI for build.nvidia.com{RESET}",
+        f"{ORANGE}{BOLD}✻ nvchat{RESET}  {WHITE}Desktop & Coding Agent for build.nvidia.com{RESET}",
         "",
         f"  {GRAY}Router   {RESET}{route_txt}",
         f"  {GRAY}Folder   {RESET}{WHITE}{short_cwd(cwd)}{RESET}{branch_txt}",
+        f"  {GRAY}Session  {RESET}{DIM}{session_id} (auto-saved){RESET}",
         f"  {GRAY}Safety   {RESET}{perm_txt}",
-        f"  {GRAY}Tools    {RESET}{DIM}bash · terminal · sessions · browser · web · files · grep{RESET}",
-        f"  {GRAY}Help     {RESET}{CYAN}/help{RESET} {DIM}commands{RESET} · {CYAN}/router{RESET} {DIM}routing{RESET} · {CYAN}@fast/@smart/@heavy{RESET} {DIM}override{RESET}",
+        f"  {GRAY}Tools    {RESET}{DIM}screen · mouse · keyboard · bash · terminal · browser · files{RESET}",
+        f"  {GRAY}Help     {RESET}{CYAN}/help{RESET} · {CYAN}/sessions{RESET} · {CYAN}/resume{RESET} · {CYAN}@fast/@smart/@vision/@heavy{RESET}",
     ]
     draw_box(lines, border_color=ORANGE)
     print()
@@ -127,10 +119,25 @@ def print_status_rule(router_mode: str, model: str, cwd: Path, tool_count: int, 
     loc = short_cwd(cwd) + (f" ({branch})" if branch else "")
     badge = f"⚡{router_mode}" if router_mode == "auto" else router_mode
     left = f"{GRAY}{badge} · {CYAN}{short_model(model)}{GRAY} · {loc}{RESET}"
-    right = f"{GRAY}turns:{turns} · tools:{tool_count}{RESET}"
+    right = f"{GRAY}turns:{turns} · tools:{tool_count} · autosaved{RESET}"
     print(f"{GRAY}{'─' * w}{RESET}")
     gap = max(2, w - visible_len(left) - visible_len(right))
     print(f"{left}{' ' * gap}{right}")
+
+
+def print_sessions_table(sessions: list[dict], current_id: str) -> None:
+    if not sessions:
+        print(f"{DIM}No saved conversations found yet.{RESET}")
+        return
+    print(f"\n{BOLD}Saved Conversations:{RESET}")
+    for i, s in enumerate(sessions, 1):
+        mark = f" {GREEN}*(current){RESET}" if s["id"] == current_id else ""
+        dt = s.get("updated_at", "")[:16].replace("T", " ")
+        print(
+            f"  {CYAN}{i:2d}.{RESET} {WHITE}{s['title']}{RESET}{mark}\n"
+            f"      {GRAY}id:{s['id']} · {dt} · {s.get('turns', 0)} turns · {short_cwd(Path(s.get('cwd', '.')))}{RESET}"
+        )
+    print(f"\n{DIM}Use /resume <number or id> to load a conversation.{RESET}\n")
 
 
 class Spinner:
@@ -154,16 +161,12 @@ class Spinner:
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
-    def update(self, label: str) -> None:
-        self.label = label
-
     def _run(self) -> None:
         idx = 0
         while not self._stop_event.is_set():
             elapsed = time.monotonic() - self._start
             frame = self.FRAMES[idx % len(self.FRAMES)]
-            msg = f"\r\033[2K{ORANGE}{frame}{RESET} {DIM}{self.label} ({elapsed:.1f}s){RESET}"
-            sys.stdout.write(msg)
+            sys.stdout.write(f"\r\033[2K{ORANGE}{frame}{RESET} {DIM}{self.label} ({elapsed:.1f}s){RESET}")
             sys.stdout.flush()
             idx += 1
             time.sleep(0.08)
@@ -180,13 +183,26 @@ class Spinner:
 
 
 def print_route_badge(tier: str, model: str, reason: str, ms: float) -> None:
-    color = {"fast": CYAN, "smart": GREEN, "heavy": ORANGE}.get(tier, WHITE)
-    icon = {"fast": "⚡", "smart": "🧠", "heavy": "🔥"}.get(tier, "•")
+    color = {"fast": CYAN, "smart": GREEN, "heavy": ORANGE, "vision": YELLOW}.get(tier, WHITE)
+    icon = {"fast": "⚡", "smart": "🧠", "heavy": "🔥", "vision": "👁"}.get(tier, "•")
     print(f"{DIM}{icon} Route [{RESET}{color}{tier}{RESET}{DIM}] → {short_model(model)} ({reason}, {ms:.0f}ms){RESET}")
 
 
 def format_tool_header(name: str, args: dict) -> str:
-    if name == "bash":
+    if name == "screen_capture":
+        preview = "active window" if args.get("active_window_only") else "full desktop"
+    elif name == "screen_info":
+        preview = "resolution, cursor & windows"
+    elif name == "mouse_control":
+        act = args.get("action", "")
+        if "x" in args and "y" in args:
+            preview = f"{act} ({args['x']}, {args['y']})"
+        else:
+            preview = f"{act} {args.get('direction', '')}".strip()
+    elif name == "keyboard_control":
+        act = args.get("action", "")
+        preview = f"{act}: {args.get('text') or args.get('keys', '')}"
+    elif name == "bash":
         preview = args.get("command", "").replace("\n", " ; ")
     elif name == "open_terminal":
         preview = args.get("command") or args.get("title") or "interactive shell"
@@ -215,8 +231,7 @@ def print_tool_result(ok: bool, summary: str, body: str = "", max_lines: int = 1
     print(f"  {GRAY}⎿{RESET}  {icon} {summary}")
     if body:
         lines = body.rstrip().splitlines()
-        shown = lines[:max_lines]
-        for ln in shown:
+        for ln in lines[:max_lines]:
             if len(ln) > 120:
                 ln = ln[:117] + "…"
             print(f"     {DIM}{ln}{RESET}")
@@ -238,7 +253,7 @@ def print_diff_preview(path: str, old_text: str, new_text: str, max_lines: int =
     if not diff:
         print(f"  {GRAY}⎿  (no text changes){RESET}")
         return
-    for i, ln in enumerate(diff[:max_lines]):
+    for ln in diff[:max_lines]:
         if ln.startswith("+") and not ln.startswith("+++"):
             print(f"     {GREEN}{ln}{RESET}")
         elif ln.startswith("-") and not ln.startswith("---"):
@@ -252,7 +267,6 @@ def print_diff_preview(path: str, old_text: str, new_text: str, max_lines: int =
 
 
 def ask_permission(action_desc: str) -> str:
-    """Returns 'yes', 'no', 'always_tool', or 'yolo'."""
     if not sys.stdin.isatty():
         return "no"
     prompt = (
@@ -285,12 +299,9 @@ def format_inline_md(line: str) -> str:
 
 
 class StreamMarkdownPrinter:
-    """Lightweight line-buffered terminal formatter for streamed assistant responses."""
-
     def __init__(self) -> None:
         self._buf = ""
         self._in_code = False
-        self._code_lang = ""
         self._started = False
 
     def feed(self, text: str) -> None:
@@ -308,17 +319,15 @@ class StreamMarkdownPrinter:
         if stripped.startswith("```"):
             if not self._in_code:
                 self._in_code = True
-                self._code_lang = stripped[3:].strip() or "code"
-                print(f"{GRAY}┌─ {CYAN}{self._code_lang}{GRAY} {'─' * max(10, 44 - len(self._code_lang))}{RESET}")
+                lang = stripped[3:].strip() or "code"
+                print(f"{GRAY}┌─ {CYAN}{lang}{GRAY} {'─' * max(10, 44 - len(lang))}{RESET}")
             else:
                 self._in_code = False
                 print(f"{GRAY}└{'─' * 48}{RESET}")
             return
-
         if self._in_code:
             print(f"{GRAY}│{RESET} {BG_CODE}{line}{RESET}")
             return
-
         if line.startswith("### "):
             print(f"{BOLD}{CYAN}{line[4:]}{RESET}")
         elif line.startswith("## "):
@@ -337,4 +346,4 @@ class StreamMarkdownPrinter:
             self._in_code = False
         if self._started:
             sys.stdout.flush()
-          
+EOF
