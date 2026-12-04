@@ -1,172 +1,114 @@
-import json
-import urllib.error
-import urllib.request
-from typing import Callable
+cat << 'EOF' > ~/nvchat/nvchat_cli/router.py
+import re
+import time
+from dataclasses import dataclass
+
+from .client import chat_completion
+
+VISION_KEYWORDS = re.compile(
+    r"\b(screen|screenshot|desktop|look at|see my|what is on|on my monitor|"
+    r"cursor|mouse|click|double click|right click|scroll|drag|type into|"
+    r"press key|window|gui|button|icon)\b",
+    re.IGNORECASE,
+)
+
+SMART_KEYWORDS = re.compile(
+    r"\b(code|bug|debug|fix|refactor|implement|build|create|write|edit|patch|"
+    r"terminal|shell|bash|script|systemctl|docker|git|python|typescript|rust|c\+\+|"
+    r"browser|website|search|scrape|fetch|file|directory|grep|error|traceback|"
+    r"exception|install|configure|linux|mint|server|api|database|sql|test)\b",
+    re.IGNORECASE,
+)
+
+HEAVY_KEYWORDS = re.compile(
+    r"\b(architect|architecture|entire codebase|full stack|migrate|rewrite|"
+    r"multi-file|deep analysis|optimize algorithm|security audit|complex)\b",
+    re.IGNORECASE,
+)
+
+FAST_GREETING = re.compile(
+    r"^(hi|hello|hey|yo|sup|thanks|thank you|ok|cool|what is [^?]{1,40}|"
+    r"who are you|help|ping|test)\W*$",
+    re.IGNORECASE,
+)
 
 
-def fetch_models(api_key: str, base_url: str, search: str = "") -> list[str]:
-    url = f"{base_url.rstrip('/')}/models"
-    headers = {
-        "Accept": "application/json",
-        "User-Agent": "nvchat-cli/2.0",
-    }
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-
-    req = urllib.request.Request(url, headers=headers, method="GET")
-    try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"HTTP {e.code} fetching models: {body}") from e
-    except urllib.error.URLError as e:
-        raise RuntimeError(f"Network error: {e.reason}") from e
-
-    models = sorted(item["id"] for item in data.get("data", []) if "id" in item)
-    if search:
-        s = search.lower()
-        models = [m for m in models if s in m.lower()]
-    return models
+@dataclass
+class RouteDecision:
+    tier: str
+    model: str
+    reason: str
+    latency_ms: float
 
 
-def _format_http_error(e: urllib.error.HTTPError) -> str:
-    body = e.read().decode("utf-8", errors="replace")
-    try:
-        err_json = json.loads(body)
-        detail = err_json.get("detail") or err_json.get("error", {}).get("message") or body
-    except json.JSONDecodeError:
-        detail = body
-    return f"HTTP {e.code}: {detail}"
+class SmartRouter:
+    def __init__(self, api_key: str, base_url: str, tiers: dict[str, str]) -> None:
+        self.api_key = api_key
+        self.base_url = base_url
+        self.tiers = tiers
 
+    def route(self, prompt: str, mode: str, manual_model: str, has_history: bool = False) -> RouteDecision:
+        t0 = time.monotonic()
 
-def chat_completion(
-    api_key: str,
-    base_url: str,
-    model: str,
-    messages: list[dict],
-    tools: list[dict] | None = None,
-    temperature: float = 0.5,
-    max_tokens: int = 4096,
-    stream: bool = True,
-    enable_thinking: bool = True,
-    on_thinking: Callable[[str], None] | None = None,
-    on_content: Callable[[str], None] | None = None,
-    timeout: int = 180,
-) -> dict:
-    """
-    Calls OpenAI-compatible NVIDIA NIM /chat/completions endpoint.
-    Returns {"content": str, "reasoning": str, "tool_calls": list[dict]}.
-    """
-    url = f"{base_url.rstrip('/')}/chat/completions"
-    payload: dict = {
-        "model": model,
-        "messages": messages,
-        "temperature": temperature,
-        "max_tokens": max_tokens,
-        "stream": stream,
-    }
-    if tools:
-        payload["tools"] = tools
-        payload["tool_choice"] = "auto"
+        stripped = prompt.strip()
+        for prefix, tier in (("@fast ", "fast"), ("@smart ", "smart"), ("@heavy ", "heavy"), ("@vision ", "vision")):
+            if stripped.lower().startswith(prefix):
+                return RouteDecision(tier, self.tiers[tier], "explicit @override", (time.monotonic() - t0) * 1000)
 
-    if not enable_thinking:
-        payload["chat_template_kwargs"] = {"enable_thinking": False}
+        if mode in ("fast", "smart", "heavy", "vision"):
+            return RouteDecision(mode, self.tiers[mode], f"locked:{mode}", (time.monotonic() - t0) * 1000)
 
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "Accept": "text/event-stream" if stream else "application/json",
-            "User-Agent": "nvchat-cli/2.0",
-        },
-        method="POST",
-    )
+        if mode == "manual":
+            return RouteDecision("manual", manual_model, "manual model", (time.monotonic() - t0) * 1000)
 
-    if not stream:
+        if VISION_KEYWORDS.search(prompt):
+            return RouteDecision("vision", self.tiers["vision"], "desktop vision/GUI control", (time.monotonic() - t0) * 1000)
+
+        if HEAVY_KEYWORDS.search(prompt) or len(prompt) > 1200:
+            return RouteDecision("heavy", self.tiers["heavy"], "heavy coding/architecture", (time.monotonic() - t0) * 1000)
+
+        if FAST_GREETING.match(stripped) and not has_history:
+            return RouteDecision("fast", self.tiers["fast"], "quick query", (time.monotonic() - t0) * 1000)
+
+        if SMART_KEYWORDS.search(prompt) or "```" in prompt or "/" in prompt or "~/" in prompt:
+            return RouteDecision("smart", self.tiers["smart"], "agent/coding task", (time.monotonic() - t0) * 1000)
+
+        if len(stripped) <= 45 and not has_history:
+            return RouteDecision("fast", self.tiers["fast"], "short prompt", (time.monotonic() - t0) * 1000)
+
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as e:
-            raise RuntimeError(_format_http_error(e)) from e
-        except urllib.error.URLError as e:
-            raise RuntimeError(f"Network error: {e.reason}") from e
+            res = chat_completion(
+                api_key=self.api_key,
+                base_url=self.base_url,
+                model=self.tiers.get("router", self.tiers["fast"]),
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "Classify the user prompt into exactly one word: FAST, SMART, or HEAVY.\n"
+                            "- FAST: simple Q&A, chat, definitions, short summaries.\n"
+                            "- SMART: coding, Linux commands, file edits, web search, browser/terminal/desktop actions.\n"
+                            "- HEAVY: large architecture, multi-file system design, deep debugging.\n"
+                            "Reply with ONE word only."
+                        ),
+                    },
+                    {"role": "user", "content": prompt[:600]},
+                ],
+                temperature=0.0,
+                max_tokens=8,
+                stream=False,
+                enable_thinking=False,
+                timeout=8,
+            )
+            label = res["content"].strip().upper()
+            elapsed = (time.monotonic() - t0) * 1000
+            if "HEAVY" in label:
+                return RouteDecision("heavy", self.tiers["heavy"], "ai-routed", elapsed)
+            if "SMART" in label:
+                return RouteDecision("smart", self.tiers["smart"], "ai-routed", elapsed)
+            return RouteDecision("fast", self.tiers["fast"], "ai-routed", elapsed)
+        except Exception:
+            elapsed = (time.monotonic() - t0) * 1000
+            return RouteDecision("smart", self.tiers["smart"], "fallback-smart", elapsed)
+EOF
 
-        msg = data.get("choices", [{}])[0].get("message", {})
-        reasoning = msg.get("reasoning_content") or ""
-        content = msg.get("content") or ""
-        tool_calls = msg.get("tool_calls") or []
-        if reasoning and on_thinking:
-            on_thinking(reasoning)
-        if content and on_content:
-            on_content(content)
-        return {"content": content, "reasoning": reasoning, "tool_calls": tool_calls}
-
-    content_parts: list[str] = []
-    reasoning_parts: list[str] = []
-    tc_acc: dict[int, dict] = {}
-
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            for raw_line in resp:
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line or line.startswith(":") or not line.startswith("data:"):
-                    continue
-                data_str = line[5:].strip()
-                if data_str == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(data_str)
-                except json.JSONDecodeError:
-                    continue
-
-                choices = chunk.get("choices")
-                if not choices:
-                    continue
-                delta = choices[0].get("delta") or {}
-
-                r_piece = delta.get("reasoning_content")
-                if r_piece:
-                    reasoning_parts.append(r_piece)
-                    if on_thinking:
-                        on_thinking(r_piece)
-
-                c_piece = delta.get("content")
-                if c_piece:
-                    content_parts.append(c_piece)
-                    if on_content:
-                        on_content(c_piece)
-
-                tc_deltas = delta.get("tool_calls")
-                if tc_deltas:
-                    for item in tc_deltas:
-                        idx = item.get("index", 0)
-                        if idx not in tc_acc:
-                            tc_acc[idx] = {
-                                "id": item.get("id") or f"call_{idx}",
-                                "type": item.get("type") or "function",
-                                "function": {"name": "", "arguments": ""},
-                            }
-                        else:
-                            if item.get("id"):
-                                tc_acc[idx]["id"] = item["id"]
-                        fn = item.get("function") or {}
-                        if fn.get("name"):
-                            tc_acc[idx]["function"]["name"] += fn["name"]
-                        if fn.get("arguments"):
-                            tc_acc[idx]["function"]["arguments"] += fn["arguments"]
-
-    except urllib.error.HTTPError as e:
-        raise RuntimeError(_format_http_error(e)) from e
-    except urllib.error.URLError as e:
-        raise RuntimeError(f"Network error: {e.reason}") from e
-
-    ordered_calls = [tc_acc[k] for k in sorted(tc_acc.keys())]
-    return {
-        "content": "".join(content_parts),
-        "reasoning": "".join(reasoning_parts),
-        "tool_calls": ordered_calls,
-    }
-  
