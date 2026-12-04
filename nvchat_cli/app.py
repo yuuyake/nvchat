@@ -1,12 +1,15 @@
+cat << 'EOF' > ~/nvchat/nvchat_cli/app.py
 import argparse
 import json
 import readline
 import sys
+from datetime import datetime
 from pathlib import Path
 
 from .client import chat_completion, fetch_models
-from .config import BASE_URL, CONFIG_DIR, DEFAULT_TIERS, HISTORY_FILE, get_api_key, get_tiers, load_config, save_config
+from .config import BASE_URL, CONFIG_DIR, HISTORY_FILE, get_api_key, get_tiers, load_config, save_config
 from .router import SmartRouter
+from .storage import delete_session, list_sessions, load_session, new_session_id, save_session
 from .tools import READ_ONLY_TOOLS, TOOL_DEFINITIONS, ToolExecutor
 from .ui import (
     BOLD,
@@ -25,17 +28,25 @@ from .ui import (
     print_banner,
     print_diff_preview,
     print_route_badge,
+    print_sessions_table,
     print_status_rule,
     print_tool_result,
     rl_wrap,
+    short_model,
 )
 
-AGENT_SYSTEM_PROMPT = """You are nvchat, a sharp agentic AI running in the user's Linux Mint terminal.
-You have tools to run bash commands, open Linux Mint desktop terminal windows, manage background terminal sessions, open URLs in the browser, search/fetch the web, and read/write/edit workspace files.
-Rules:
-- Inspect files or run commands when needed rather than guessing.
-- Prefer edit_file for surgical changes and read_file before editing existing code.
-- Keep responses concise, accurate, and terminal-friendly.
+AGENT_SYSTEM_PROMPT = """You are nvchat, an agentic desktop & coding AI running on the user's Linux Mint machine.
+You have tools to:
+- See the user's desktop (`screen_capture`, `screen_info`)
+- Control the mouse cursor (`mouse_control`) and keyboard (`keyboard_control`)
+- Run bash commands (`bash`), open new Mint desktop terminals (`open_terminal`), and manage background sessions (`terminal_session`)
+- Open URLs (`browser_open`), search the web (`web_search`), and fetch pages (`web_fetch`)
+- Read/write/edit/search workspace files (`read_file`, `write_file`, `edit_file`, `list_files`, `grep_search`)
+
+Desktop GUI workflow rules:
+- ALWAYS call `screen_capture` (and optionally `screen_info`) BEFORE clicking or typing into GUI windows so you can see the exact layout and pixel coordinates.
+- After performing mouse clicks or typing in a GUI app, take another `screen_capture` to verify the result when needed.
+- Be concise, accurate, and careful with desktop actions.
 - Current working directory: {cwd}"""
 
 
@@ -43,21 +54,25 @@ def print_help() -> None:
     print(
         f"""
 {BOLD}Commands:{RESET}
-  {CYAN}/help{RESET}                        Show this help
-  {CYAN}/router [auto|fast|smart|heavy|manual]{RESET}  Set routing mode
-  {CYAN}/models [filter]{RESET}             List live build.nvidia.com models
-  {CYAN}/model <id>{RESET}                  Switch manual model (also switches router to manual)
-  {CYAN}/yolo{RESET}                        Toggle auto-approve for all tools
-  {CYAN}/think{RESET}                       Toggle reasoning/thinking trace display
-  {CYAN}/cd <path>{RESET}                   Change working directory
-  {CYAN}/clear{RESET}                       Reset conversation history
-  {CYAN}/save <file.md>{RESET}              Save conversation to Markdown
-  {CYAN}/exit{RESET} or {CYAN}Ctrl+D{RESET}              Quit
+  {CYAN}/help{RESET}                                  Show this help
+  {CYAN}/sessions{RESET}                              List auto-saved conversations
+  {CYAN}/resume [num|id]{RESET}                       Resume last (or chosen) conversation
+  {CYAN}/delete <num|id>{RESET}                       Delete a saved conversation
+  {CYAN}/save [file.md]{RESET}                        Export conversation to Markdown
+  {CYAN}/router [auto|fast|smart|vision|heavy|manual]{RESET}  Set routing mode
+  {CYAN}/models [filter]{RESET}                       List live build.nvidia.com models
+  {CYAN}/model <id>{RESET}                            Switch manual model
+  {CYAN}/yolo{RESET}                                  Toggle auto-approve for all tools
+  {CYAN}/think{RESET}                                 Toggle reasoning traces
+  {CYAN}/cd <path>{RESET}                             Change working directory
+  {CYAN}/clear{RESET}                                 Start a fresh conversation
+  {CYAN}/exit{RESET} or {CYAN}Ctrl+D{RESET}                        Quit
 
 {BOLD}Quick Routing Prefixes:{RESET}
-  {CYAN}@fast <prompt>{RESET}   Force fast model   ({DIM}lightning-30b{RESET})
-  {CYAN}@smart <prompt>{RESET}  Force smart model  ({DIM}super-vl-120b{RESET})
-  {CYAN}@heavy <prompt>{RESET}  Force heavy model  ({DIM}qwen3-coder-480b{RESET})
+  {CYAN}@fast <prompt>{RESET}     Quick chat ({DIM}lightning-30b{RESET})
+  {CYAN}@smart <prompt>{RESET}    Coding & tools ({DIM}super-vl-120b{RESET})
+  {CYAN}@vision <prompt>{RESET}   Desktop vision & GUI control ({DIM}super-vl-120b{RESET})
+  {CYAN}@heavy <prompt>{RESET}    Large refactors ({DIM}qwen3-coder-480b{RESET})
 
 {DIM}Multi-line input: enter \"\"\" on a line, paste/type, then \"\"\" to send.{RESET}
 """
@@ -78,6 +93,21 @@ def read_user_input(prompt_str: str) -> str:
     return line
 
 
+def prune_old_screenshots(messages: list[dict], keep_latest: int = 2) -> None:
+    """Keep only the newest N base64 images in memory so context stays fast."""
+    img_indices = [
+        i for i, m in enumerate(messages)
+        if m.get("role") == "user" and isinstance(m.get("content"), list)
+    ]
+    for idx in img_indices[:-keep_latest]:
+        parts = [
+            p.get("text", "") if p.get("type") == "text" else "[earlier screenshot omitted]"
+            for p in messages[idx]["content"]
+            if isinstance(p, dict)
+        ]
+        messages[idx]["content"] = "\n".join(p for p in parts if p)
+
+
 def run_agent_turn(
     api_key: str,
     base_url: str,
@@ -95,7 +125,6 @@ def run_agent_turn(
     always_allowed_tools: set[str],
     enable_tools: bool = True,
 ) -> tuple[str, int, bool]:
-    """Runs routing + multi-step tool loop. Returns (used_model, tools_executed, yolo)."""
     spinner = Spinner("Routing")
     spinner.start()
     decision = router.route(user_prompt, router_mode, manual_model, has_history=len(messages) > 2)
@@ -104,7 +133,7 @@ def run_agent_turn(
 
     active_model = decision.model
     clean_prompt = user_prompt
-    for prefix in ("@fast ", "@smart ", "@heavy "):
+    for prefix in ("@fast ", "@smart ", "@heavy ", "@vision "):
         if clean_prompt.strip().lower().startswith(prefix):
             clean_prompt = clean_prompt.strip()[len(prefix):]
             break
@@ -112,8 +141,9 @@ def run_agent_turn(
     messages.append({"role": "user", "content": clean_prompt})
     tools_executed = 0
 
-    for _step in range(16):
-        spinner.start(f"Thinking · {active_model.split('/')[-1]}")
+    for _step in range(20):
+        prune_old_screenshots(messages, keep_latest=2)
+        spinner.start(f"Thinking · {short_model(active_model)}")
         thinking_started = False
         md = StreamMarkdownPrinter()
 
@@ -155,10 +185,9 @@ def run_agent_turn(
             if thinking_started:
                 print(f"\n{GRAY}╰───────────────────────────────────────────────{RESET}")
             err_msg = str(e)
-            # Auto-fallback if model rejects tools or 404s
-            if enable_tools and ("tool" in err_msg.lower() or "404" in err_msg) and active_model != router.tiers["smart"]:
-                print(f"{YELLOW}Model {active_model} unavailable/unsupported for tools, falling back to smart model...{RESET}")
-                active_model = router.tiers["smart"]
+            if enable_tools and ("tool" in err_msg.lower() or "404" in err_msg or "image" in err_msg.lower()) and active_model != router.tiers["vision"]:
+                print(f"{YELLOW}Switching to {short_model(router.tiers['vision'])} for compatibility...{RESET}")
+                active_model = router.tiers["vision"]
                 continue
             print(f"{RED}Error:{RESET} {err_msg}")
             messages.pop()
@@ -183,10 +212,11 @@ def run_agent_turn(
                 print()
             return active_model, tools_executed, yolo
 
-        # Record assistant message with tool_calls
         messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
         if content:
             print()
+
+        captured_images: list[dict] = []
 
         for tc in tool_calls:
             fn_name = tc["function"]["name"]
@@ -198,7 +228,6 @@ def run_agent_turn(
 
             print(format_tool_header(fn_name, fn_args))
 
-            # Preview file diff before permission prompt
             if fn_name == "edit_file" and "path" in fn_args and "old_text" in fn_args and "new_text" in fn_args:
                 p = executor._resolve(fn_args["path"])
                 if p.is_file():
@@ -210,10 +239,9 @@ def run_agent_turn(
                 old_raw = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
                 print_diff_preview(fn_args["path"], old_raw, fn_args["content"])
 
-            # Permission check
             approved = yolo or (fn_name in READ_ONLY_TOOLS) or (fn_name in always_allowed_tools)
             if not approved:
-                desc = fn_args.get("command") or fn_args.get("url") or fn_args.get("path") or fn_name
+                desc = fn_args.get("command") or fn_args.get("url") or fn_args.get("path") or fn_args.get("keys") or fn_args.get("text") or fn_name
                 choice = ask_permission(f"{fn_name}: {str(desc)[:70]}")
                 if choice == "yolo":
                     yolo = True
@@ -231,14 +259,14 @@ def run_agent_turn(
                         "role": "tool",
                         "tool_call_id": tc["id"],
                         "name": fn_name,
-                        "content": "Permission denied by user. Do not retry the exact denied action without asking.",
+                        "content": "Permission denied by user.",
                     }
                 )
                 continue
 
             tools_executed += 1
             ok, summary, detailed = executor.execute(fn_name, fn_args)
-            preview = detailed if fn_name in ("bash", "terminal_session", "web_search", "grep_search") else ""
+            preview = detailed if fn_name in ("bash", "terminal_session", "web_search", "grep_search", "screen_info") else ""
             print_tool_result(ok, summary, preview)
             messages.append(
                 {
@@ -248,35 +276,67 @@ def run_agent_turn(
                     "content": detailed,
                 }
             )
+            if executor.pending_image:
+                captured_images.append(executor.pending_image)
+                executor.pending_image = None
+
+        if captured_images:
+            # Ensure active model supports image inputs
+            if active_model != router.tiers["vision"] and "vl" not in active_model.lower() and "vision" not in active_model.lower():
+                active_model = router.tiers["vision"]
+                print(f"{DIM}👁 Switched to vision model → {short_model(active_model)}{RESET}")
+            for img in captured_images:
+                w, h = img.get("width", 0), img.get("height", 0)
+                dim_note = f" ({w}x{h} px)" if w and h else ""
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": f"[Live Desktop Screenshot{dim_note}. Inspect the UI and use exact pixel coordinates if calling mouse_control.]",
+                            },
+                            {"type": "image_url", "image_url": {"url": img["url"]}},
+                        ],
+                    }
+                )
         print()
 
-    print(f"{YELLOW}Reached max tool steps (16) for this turn.{RESET}")
+    print(f"{YELLOW}Reached max tool steps (20) for this turn.{RESET}")
     return active_model, tools_executed, yolo
 
 
-def save_conversation(path_str: str, messages: list[dict]) -> None:
+def export_markdown(path_str: str, messages: list[dict]) -> None:
+    if not path_str:
+        path_str = f"nvchat_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md"
     out = Path(path_str).expanduser()
     lines = ["# nvchat Session\n"]
     for m in messages:
         role = m.get("role", "")
         if role == "system":
             continue
-        lines.append(f"## {role.capitalize()}\n\n{m.get('content') or ''}\n")
+        content = m.get("content") or ""
+        if isinstance(content, list):
+            content = "\n".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+        lines.append(f"## {role.capitalize()}\n\n{content}\n")
     out.write_text("\n".join(lines), encoding="utf-8")
-    print(f"{GREEN}Saved conversation to {out}{RESET}")
+    print(f"{GREEN}Exported conversation to {out}{RESET}")
 
 
 def main() -> None:
     cfg = load_config()
     tiers = get_tiers(cfg)
 
-    parser = argparse.ArgumentParser(prog="nvchat", description="Claude Code-style CLI for build.nvidia.com")
+    parser = argparse.ArgumentParser(prog="nvchat", description="Claude Code-style Desktop & Coding CLI for build.nvidia.com")
     parser.add_argument("prompt", nargs="*", help="One-shot prompt (omit for interactive UI)")
     parser.add_argument("-m", "--model", default=cfg.get("default_model", tiers["smart"]), help="Manual model ID")
-    parser.add_argument("--router", choices=["auto", "fast", "smart", "heavy", "manual"], default=cfg.get("router_mode", "auto"))
+    parser.add_argument("--router", choices=["auto", "fast", "smart", "vision", "heavy", "manual"], default=cfg.get("router_mode", "auto"))
+    parser.add_argument("-c", "--continue", dest="cont", action="store_true", help="Resume the most recent saved conversation")
+    parser.add_argument("--resume", metavar="ID_OR_NUM", help="Resume a specific saved conversation")
+    parser.add_argument("--sessions", action="store_true", help="List saved conversations and exit")
     parser.add_argument("--yolo", action="store_true", help="Auto-approve all tool calls")
     parser.add_argument("--no-tools", action="store_true", help="Disable agentic tool calling")
-    parser.add_argument("--no-think", action="store_true", help="Disable thinking/reasoning output")
+    parser.add_argument("--no-think", action="store_true", help="Disable thinking/reasoning traces")
     parser.add_argument("--no-stream", action="store_true", help="Disable SSE streaming")
     parser.add_argument("-t", "--temperature", type=float, default=0.5)
     parser.add_argument("--max-tokens", type=int, default=4096)
@@ -285,6 +345,10 @@ def main() -> None:
     parser.add_argument("--set-key", action="store_true", help="Save NVIDIA API key")
     parser.add_argument("--set-model", metavar="MODEL_ID", help="Set default manual model")
     args = parser.parse_args()
+
+    if args.sessions:
+        print_sessions_table(list_sessions(), "")
+        return
 
     if args.set_key:
         get_api_key(cfg, force_prompt=True)
@@ -318,11 +382,26 @@ def main() -> None:
     yolo = args.yolo
     always_allowed: set[str] = set()
 
+    session_id = new_session_id()
     messages = [{"role": "system", "content": AGENT_SYSTEM_PROMPT.format(cwd=str(cwd))}]
+    turns = 0
+    total_tools = 0
+    active_model = args.model
 
-    # One-shot mode
+    if args.cont or args.resume:
+        loaded = load_session(args.resume or "")
+        if loaded:
+            session_id = loaded["id"]
+            messages = loaded.get("messages") or messages
+            turns = loaded.get("turns", 0)
+            total_tools = loaded.get("tools_used", 0)
+            active_model = loaded.get("model") or active_model
+            print(f"{GREEN}Resumed conversation:{RESET} {loaded.get('title', session_id)} ({turns} turns)")
+        else:
+            print(f"{YELLOW}No matching saved conversation found; starting fresh.{RESET}")
+
     if full_prompt:
-        run_agent_turn(
+        used_model, used_tools, yolo = run_agent_turn(
             api_key=api_key,
             base_url=args.base_url,
             router=router,
@@ -339,9 +418,9 @@ def main() -> None:
             always_allowed_tools=always_allowed,
             enable_tools=not args.no_tools,
         )
+        save_session(session_id, messages, used_model, executor.cwd, turns + 1, total_tools + used_tools)
         return
 
-    # Interactive Claude Code-style REPL
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     if HISTORY_FILE.exists():
         try:
@@ -350,10 +429,7 @@ def main() -> None:
             pass
     readline.set_history_length(1000)
 
-    print_banner(router_mode, tiers, args.model, cwd, yolo)
-    active_model = args.model
-    total_tools = 0
-    turns = 0
+    print_banner(router_mode, tiers, active_model, cwd, yolo, session_id)
 
     try:
         while True:
@@ -380,8 +456,29 @@ def main() -> None:
                     break
                 elif cmd == "/help":
                     print_help()
+                elif cmd in ("/sessions", "/convos", "/history"):
+                    print_sessions_table(list_sessions(), session_id)
+                elif cmd == "/resume":
+                    loaded = load_session(arg)
+                    if not loaded:
+                        print(f"{RED}Conversation not found.{RESET} Use /sessions to list saved IDs.")
+                    else:
+                        session_id = loaded["id"]
+                        messages = loaded.get("messages") or messages
+                        turns = loaded.get("turns", 0)
+                        total_tools = loaded.get("tools_used", 0)
+                        active_model = loaded.get("model") or active_model
+                        print(f"{GREEN}Resumed:{RESET} {loaded.get('title', session_id)} ({turns} turns)")
+                elif cmd == "/delete":
+                    if not arg:
+                        print(f"{YELLOW}Usage: /delete <num or id>{RESET}")
+                    else:
+                        deleted = delete_session(arg)
+                        print(f"{GREEN}Deleted session {deleted}{RESET}" if deleted else f"{RED}Session not found.{RESET}")
+                elif cmd == "/save":
+                    export_markdown(arg, messages)
                 elif cmd == "/router":
-                    if arg in ("auto", "fast", "smart", "heavy", "manual"):
+                    if arg in ("auto", "fast", "smart", "vision", "heavy", "manual"):
                         router_mode = arg
                         print(f"{GREEN}Router mode:{RESET} {router_mode}")
                     else:
@@ -418,15 +515,11 @@ def main() -> None:
                         else:
                             print(f"{RED}Not a directory:{RESET} {target}")
                 elif cmd == "/clear":
+                    session_id = new_session_id()
                     messages = [{"role": "system", "content": AGENT_SYSTEM_PROMPT.format(cwd=str(executor.cwd))}]
                     turns = 0
                     total_tools = 0
-                    print(f"{YELLOW}Conversation cleared.{RESET}")
-                elif cmd == "/save":
-                    if arg:
-                        save_conversation(arg, messages)
-                    else:
-                        print(f"{YELLOW}Usage: /save chat.md{RESET}")
+                    print(f"{YELLOW}Started fresh conversation ({session_id}).{RESET}")
                 else:
                     print(f"{YELLOW}Unknown command: {cmd}. Type /help.{RESET}")
                 continue
@@ -452,9 +545,12 @@ def main() -> None:
             active_model = used_model
             total_tools += used_tools
             turns += 1
+            save_session(session_id, messages, active_model, executor.cwd, turns, total_tools)
     finally:
+        if turns > 0:
+            save_session(session_id, messages, active_model, executor.cwd, turns, total_tools)
         try:
             readline.write_history_file(str(HISTORY_FILE))
         except OSError:
             pass
-          
+EOF
