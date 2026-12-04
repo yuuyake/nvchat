@@ -1,4 +1,3 @@
-cat << 'EOF' > ~/nvchat/nvchat_cli/ui.py
 import difflib
 import os
 import re
@@ -346,4 +345,3 @@ class StreamMarkdownPrinter:
             self._in_code = False
         if self._started:
             sys.stdout.flush()
-EOF

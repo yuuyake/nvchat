@@ -1,4 +1,3 @@
-cat << 'EOF' > ~/nvchat/nvchat_cli/router.py
 import re
 import time
 from dataclasses import dataclass

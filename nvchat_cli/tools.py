@@ -1,4 +1,3 @@
-cat << 'EOF' > ~/nvchat/nvchat_cli/tools.py
 import base64
 import os
 import re
@@ -863,4 +862,3 @@ class ToolExecutor:
             if len(hits) >= 80:
                 break
         return True, f"{len(hits)} matches", "\n".join(hits) or "(no matches)"
-EOF

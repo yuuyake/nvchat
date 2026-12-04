@@ -1,4 +1,3 @@
-cat << 'EOF' > ~/nvchat/nvchat_cli/storage.py
 import json
 import uuid
 from datetime import datetime
@@ -137,4 +136,3 @@ def delete_session(identifier: str) -> str | None:
         fp.unlink()
         return loaded["id"]
     return None
-EOF

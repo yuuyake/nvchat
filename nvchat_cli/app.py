@@ -1,4 +1,3 @@
-cat << 'EOF' > ~/nvchat/nvchat_cli/app.py
 import argparse
 import json
 import readline
@@ -553,4 +552,3 @@ def main() -> None:
             readline.write_history_file(str(HISTORY_FILE))
         except OSError:
             pass
-EOF
