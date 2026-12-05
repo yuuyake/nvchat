@@ -1,3 +1,4 @@
+cat << 'EOF' > ~/nvchat/nvchat_cli/config.py
 import getpass
 import json
 import os
@@ -18,6 +19,7 @@ CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / 
 CONFIG_FILE = CONFIG_DIR / "config.json"
 HISTORY_FILE = CONFIG_DIR / "history"
 SESSIONS_DIR = CONFIG_DIR / "sessions"
+USAGE_FILE = CONFIG_DIR / "usage.json"
 SCREENS_DIR = Path("/tmp/nvchat_screens")
 
 
@@ -78,3 +80,4 @@ def get_api_key(cfg: dict, force_prompt: bool = False, required: bool = True) ->
         save_config(cfg)
         print(f"Saved key to {CONFIG_FILE} (chmod 600).")
     return key
+EOF
