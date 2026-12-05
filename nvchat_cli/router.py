@@ -3,6 +3,7 @@ import time
 from dataclasses import dataclass
 
 from .client import chat_completion
+from .usage import record_usage
 
 VISION_KEYWORDS = re.compile(
     r"\b(screen|screenshot|desktop|look at|see my|what is on|on my monitor|"
@@ -76,10 +77,11 @@ class SmartRouter:
             return RouteDecision("fast", self.tiers["fast"], "short prompt", (time.monotonic() - t0) * 1000)
 
         try:
+            router_model = self.tiers.get("router", self.tiers["fast"])
             res = chat_completion(
                 api_key=self.api_key,
                 base_url=self.base_url,
-                model=self.tiers.get("router", self.tiers["fast"]),
+                model=router_model,
                 messages=[
                     {
                         "role": "system",
@@ -99,6 +101,9 @@ class SmartRouter:
                 enable_thinking=False,
                 timeout=8,
             )
+            u = res.get("usage") or {}
+            record_usage(router_model, int(u.get("prompt_tokens", 0)), int(u.get("completion_tokens", 0)), int(u.get("total_tokens", 0)))
+
             label = res["content"].strip().upper()
             elapsed = (time.monotonic() - t0) * 1000
             if "HEAVY" in label:
@@ -109,5 +114,4 @@ class SmartRouter:
         except Exception:
             elapsed = (time.monotonic() - t0) * 1000
             return RouteDecision("smart", self.tiers["smart"], "fallback-smart", elapsed)
-EOF
-
+            
