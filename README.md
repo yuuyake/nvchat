@@ -44,5 +44,6 @@ rm -f ~/.local/bin/nvchat
 rm -rf ~/nvchat ~/.config/nvchat /tmp/nvchat_sessions /tmp/nvchat_screens
 ```
 
-** Preview of the cli tool working **
-[New project.webm](https://github.com/user-attachments/assets/44643a02-d048-48c0-973f-59ca94e84d64)
+** Showcase of the cli tool working **
+
+[Showcase](https://github.com/user-attachments/assets/44643a02-d048-48c0-973f-59ca94e84d64)
