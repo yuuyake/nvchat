@@ -6,7 +6,10 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import date, timedelta
 from pathlib import Path
+
+from .usage import fmt_tokens
 
 IS_TTY = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
 
@@ -14,12 +17,19 @@ RESET = "\033[0m" if IS_TTY else ""
 BOLD = "\033[1m" if IS_TTY else ""
 DIM = "\033[2m" if IS_TTY else ""
 
-ORANGE = "\033[38;5;209m" if IS_TTY else ""
+# NVIDIA Green signature palette
+NV_GREEN = "\033[38;5;118m" if IS_TTY else ""
+NV_LIME = "\033[38;5;154m" if IS_TTY else ""
+NV_EMERALD = "\033[38;5;40m" if IS_TTY else ""
+NV_MINT = "\033[38;5;114m" if IS_TTY else ""
+NV_FOREST = "\033[38;5;28m" if IS_TTY else ""
+NV_DEEP = "\033[38;5;22m" if IS_TTY else ""
+
 CYAN = "\033[38;5;81m" if IS_TTY else ""
-GREEN = "\033[38;5;114m" if IS_TTY else ""
 YELLOW = "\033[38;5;221m" if IS_TTY else ""
 RED = "\033[38;5;203m" if IS_TTY else ""
 GRAY = "\033[38;5;244m" if IS_TTY else ""
+DARK_GRAY = "\033[38;5;238m" if IS_TTY else ""
 WHITE = "\033[38;5;255m" if IS_TTY else ""
 BG_CODE = "\033[48;5;235m" if IS_TTY else ""
 
@@ -38,9 +48,9 @@ def visible_len(text: str) -> int:
     return len(strip_ansi(text))
 
 
-def term_width(default: int = 88) -> int:
+def term_width(default: int = 92) -> int:
     cols = shutil.get_terminal_size((default, 24)).columns
-    return max(56, min(cols, 110))
+    return max(60, min(cols, 114))
 
 
 def short_model(model_id: str) -> str:
@@ -63,7 +73,7 @@ def short_cwd(cwd: Path) -> str:
     return "~" + s[len(home):] if s.startswith(home) else s
 
 
-def draw_box(lines: list[str], border_color: str = ORANGE, title: str = "") -> None:
+def draw_box(lines: list[str], border_color: str = NV_EMERALD, title: str = "") -> None:
     w = term_width()
     inner = w - 4
     if title:
@@ -82,58 +92,184 @@ def draw_box(lines: list[str], border_color: str = ORANGE, title: str = "") -> N
     print(f"{border_color}╰" + "─" * (w - 2) + f"╯{RESET}")
 
 
-def print_banner(router_mode: str, tiers: dict[str, str], active_model: str, cwd: Path, yolo: bool, session_id: str) -> None:
+def _mini_spark_heatmap(daily: dict, days: int = 14) -> str:
+    today = date.today()
+    vals = [int(daily.get((today - timedelta(days=i)).isoformat(), {}).get("tokens", 0)) for i in range(days - 1, -1, -1)]
+    mx = max(vals) if vals else 0
+    cells = []
+    for v in vals:
+        if v <= 0 or mx <= 0:
+            cells.append(f"{DARK_GRAY}▪{RESET}")
+        else:
+            r = v / mx
+            if r >= 0.75:
+                cells.append(f"{NV_GREEN}■{RESET}")
+            elif r >= 0.45:
+                cells.append(f"{NV_EMERALD}■{RESET}")
+            elif r >= 0.20:
+                cells.append(f"{NV_FOREST}■{RESET}")
+            else:
+                cells.append(f"{NV_DEEP}■{RESET}")
+    return "".join(cells)
+
+
+def print_banner(router_mode: str, tiers: dict[str, str], active_model: str, cwd: Path, yolo: bool, session_id: str, stats: dict) -> None:
     branch = get_git_branch(cwd)
-    branch_txt = f" {GRAY}({CYAN}{branch}{GRAY}){RESET}" if branch else ""
-    perm_txt = f"{RED}YOLO (auto-approve){RESET}" if yolo else f"{GREEN}Interactive Guard{RESET}"
+    branch_txt = f" {GRAY}({NV_MINT}{branch}{GRAY}){RESET}" if branch else ""
+    perm_txt = f"{RED}YOLO (auto-approve){RESET}" if yolo else f"{NV_MINT}Interactive Guard{RESET}"
 
     if router_mode == "auto":
         route_txt = (
-            f"{YELLOW}⚡ AUTO{RESET}  "
-            f"{GRAY}fast:{RESET}{CYAN}{short_model(tiers['fast'])}{RESET} "
-            f"{GRAY}│ smart/vl:{RESET}{GREEN}{short_model(tiers['smart'])}{RESET}"
+            f"{NV_LIME}⚡ AUTO{RESET}  "
+            f"{GRAY}fast:{RESET}{NV_MINT}{short_model(tiers['fast'])}{RESET} "
+            f"{GRAY}│ smart/vl:{RESET}{NV_GREEN}{short_model(tiers['smart'])}{RESET}"
         )
     elif router_mode in ("fast", "smart", "heavy", "vision"):
-        route_txt = f"{CYAN}{router_mode.upper()}{RESET} → {GREEN}{short_model(tiers[router_mode])}{RESET}"
+        route_txt = f"{NV_LIME}{router_mode.upper()}{RESET} → {NV_GREEN}{short_model(tiers[router_mode])}{RESET}"
     else:
-        route_txt = f"{CYAN}MANUAL{RESET} → {GREEN}{short_model(active_model)}{RESET}"
+        route_txt = f"{NV_LIME}MANUAL{RESET} → {NV_GREEN}{short_model(active_model)}{RESET}"
+
+    spark = _mini_spark_heatmap(stats.get("daily", {}), days=14)
+    today_t = fmt_tokens(stats.get("today_tokens", 0))
+    peak_d = fmt_tokens(stats.get("peak_day", ("—", 0))[1])
+    streak = stats.get("streak", 0)
 
     lines = [
-        f"{ORANGE}{BOLD}✻ nvchat{RESET}  {WHITE}Desktop & Coding Agent for build.nvidia.com{RESET}",
-        "",
+        f"{NV_GREEN}{BOLD}◆ NVIDIA NIM{RESET}  {WHITE}{BOLD}nvchat{RESET} {GRAY}· Desktop & Coding Agent for build.nvidia.com{RESET}",
+        f"{DARK_GRAY}{'─' * (term_width() - 6)}{RESET}",
         f"  {GRAY}Router   {RESET}{route_txt}",
         f"  {GRAY}Folder   {RESET}{WHITE}{short_cwd(cwd)}{RESET}{branch_txt}",
-        f"  {GRAY}Session  {RESET}{DIM}{session_id} (auto-saved){RESET}",
-        f"  {GRAY}Safety   {RESET}{perm_txt}",
-        f"  {GRAY}Tools    {RESET}{DIM}screen · mouse · keyboard · bash · terminal · browser · files{RESET}",
-        f"  {GRAY}Help     {RESET}{CYAN}/help{RESET} · {CYAN}/sessions{RESET} · {CYAN}/resume{RESET} · {CYAN}@fast/@smart/@vision/@heavy{RESET}",
+        f"  {GRAY}Session  {RESET}{DIM}{session_id} (auto-saved){RESET}  {GRAY}│{RESET}  {GRAY}Safety {RESET}{perm_txt}",
+        f"  {GRAY}Tokens   {RESET}{spark}  {GRAY}today:{RESET}{NV_GREEN}{today_t}{RESET} {GRAY}│ peak/day:{RESET}{NV_LIME}{peak_d}{RESET} {GRAY}│ streak:{RESET}{WHITE}{streak}d{RESET}",
+        f"  {GRAY}Commands {RESET}{NV_MINT}/stats{RESET} {DIM}heatmap & peaks{RESET} · {NV_MINT}/sessions{RESET} · {NV_MINT}/resume{RESET} · {NV_MINT}/help{RESET}",
     ]
-    draw_box(lines, border_color=ORANGE)
+    draw_box(lines, border_color=NV_EMERALD)
     print()
 
 
-def print_status_rule(router_mode: str, model: str, cwd: Path, tool_count: int, turns: int) -> None:
+def print_status_rule(router_mode: str, model: str, cwd: Path, tool_count: int, turns: int, session_tokens: int, today_tokens: int) -> None:
     w = term_width()
     branch = get_git_branch(cwd)
     loc = short_cwd(cwd) + (f" ({branch})" if branch else "")
     badge = f"⚡{router_mode}" if router_mode == "auto" else router_mode
-    left = f"{GRAY}{badge} · {CYAN}{short_model(model)}{GRAY} · {loc}{RESET}"
-    right = f"{GRAY}turns:{turns} · tools:{tool_count} · autosaved{RESET}"
-    print(f"{GRAY}{'─' * w}{RESET}")
+    left = f"{NV_FOREST}◆{RESET} {GRAY}{badge} · {NV_MINT}{short_model(model)}{GRAY} · {loc}{RESET}"
+    right = (
+        f"{GRAY}sess:{RESET}{NV_GREEN}{fmt_tokens(session_tokens)}{RESET} "
+        f"{GRAY}today:{RESET}{NV_LIME}{fmt_tokens(today_tokens)}{RESET} "
+        f"{GRAY}│ t:{turns} · fx:{tool_count}{RESET}"
+    )
+    print(f"{DARK_GRAY}{'─' * w}{RESET}")
     gap = max(2, w - visible_len(left) - visible_len(right))
     print(f"{left}{' ' * gap}{right}")
+
+
+def print_stats_dashboard(stats: dict) -> None:
+    w = term_width()
+    daily = stats.get("daily", {})
+
+    pd_lbl, pd_val = stats["peak_day"]
+    pw_lbl, pw_val = stats["peak_week"]
+    pm_lbl, pm_val = stats["peak_month"]
+    py_lbl, py_val = stats["peak_year"]
+
+    summary_lines = [
+        f"{NV_GREEN}{BOLD}◆ Token Usage & Peak Metrics{RESET}  {GRAY}(All-Time: {WHITE}{BOLD}{fmt_tokens(stats['all_time_tokens'])}{RESET}{GRAY} across {stats['all_time_requests']} calls · {stats['active_days']} active days · {NV_GREEN}{stats['streak']}d streak{RESET}{GRAY}){RESET}",
+        "",
+        f"  {BOLD}{WHITE}Current Windows{RESET}                        {BOLD}{WHITE}All-Time Peaks{RESET}",
+        f"  {GRAY}Today      {RESET}{NV_GREEN}{BOLD}{fmt_tokens(stats['today_tokens']):>8}{RESET} {GRAY}({stats['today_requests']} calls){RESET}      {GRAY}Peak Day    {RESET}{NV_LIME}{BOLD}{fmt_tokens(pd_val):>8}{RESET}  {DIM}{pd_lbl}{RESET}",
+        f"  {GRAY}This Week  {RESET}{NV_MINT}{fmt_tokens(stats['week_tokens']):>8}{RESET}                 {GRAY}Peak Week   {RESET}{NV_LIME}{BOLD}{fmt_tokens(pw_val):>8}{RESET}  {DIM}{pw_lbl}{RESET}",
+        f"  {GRAY}This Month {RESET}{NV_MINT}{fmt_tokens(stats['month_tokens']):>8}{RESET}                 {GRAY}Peak Month  {RESET}{NV_LIME}{BOLD}{fmt_tokens(pm_val):>8}{RESET}  {DIM}{pm_lbl}{RESET}",
+        f"  {GRAY}This Year  {RESET}{NV_MINT}{fmt_tokens(stats['year_tokens']):>8}{RESET}                 {GRAY}Peak Year   {RESET}{NV_LIME}{BOLD}{fmt_tokens(py_val):>8}{RESET}  {DIM}{py_lbl}{RESET}",
+    ]
+    draw_box(summary_lines, border_color=NV_EMERALD)
+
+    weeks = min(52, max(16, (w - 10) // 2))
+    today = date.today()
+    cur_monday = today - timedelta(days=today.weekday())
+    start_date = cur_monday - timedelta(weeks=weeks - 1)
+
+    non_zero = sorted(int(v.get("tokens", 0)) for v in daily.values() if int(v.get("tokens", 0)) > 0)
+    if non_zero:
+        q1 = non_zero[max(0, int(len(non_zero) * 0.25) - 1)]
+        q2 = non_zero[max(0, int(len(non_zero) * 0.50) - 1)]
+        q3 = non_zero[max(0, int(len(non_zero) * 0.75) - 1)]
+    else:
+        q1 = q2 = q3 = 1
+
+    def color_cell(val: int) -> str:
+        if val <= 0:
+            return f"{DARK_GRAY}▪ {RESET}"
+        if val <= q1 and val < q3:
+            return f"{NV_DEEP}■ {RESET}"
+        if val <= q2 and val < q3:
+            return f"{NV_FOREST}■ {RESET}"
+        if val <= q3:
+            return f"{NV_EMERALD}■ {RESET}"
+        return f"{NV_GREEN}■ {RESET}"
+
+    month_chars = [" "] * (weeks * 2)
+    last_label_pos = -4
+    prev_month = -1
+    for col in range(weeks):
+        col_date = start_date + timedelta(weeks=col)
+        if col == 0 or col_date.month != prev_month:
+            pos = col * 2
+            if pos - last_label_pos >= 4 and pos + 3 <= len(month_chars):
+                month_chars[pos : pos + 3] = list(col_date.strftime("%b"))
+                last_label_pos = pos
+            prev_month = col_date.month
+
+    heat_lines = [
+        f"{NV_GREEN}{BOLD}Token Activity Heatmap{RESET}  {GRAY}({weeks} weeks · {start_date.strftime('%b %d')} → {today.strftime('%b %d, %Y')}){RESET}",
+        f"     {GRAY}{''.join(month_chars)}{RESET}",
+    ]
+    day_labels = {0: "Mon", 2: "Wed", 4: "Fri"}
+    for row in range(7):
+        lbl = day_labels.get(row, "   ")
+        row_cells = []
+        for col in range(weeks):
+            d = start_date + timedelta(weeks=col, days=row)
+            if d > today:
+                row_cells.append("  ")
+            else:
+                val = int(daily.get(d.isoformat(), {}).get("tokens", 0))
+                row_cells.append(color_cell(val))
+        heat_lines.append(f"  {GRAY}{lbl}{RESET} {''.join(row_cells)}")
+
+    legend = (
+        f"  {GRAY}Less {DARK_GRAY}▪ {NV_DEEP}■ {NV_FOREST}■ {NV_EMERALD}■ {NV_GREEN}■{GRAY} More{RESET}"
+        f"    {DIM}(max day: {fmt_tokens(pd_val)} tokens){RESET}"
+    )
+    heat_lines.append("")
+    heat_lines.append(legend)
+    print()
+    draw_box(heat_lines, border_color=NV_FOREST)
+
+    top_models = stats.get("models", [])[:6]
+    if top_models:
+        max_m = max(v for _, v in top_models) or 1
+        bar_w = max(12, min(28, w - 58))
+        m_lines = [f"{NV_GREEN}{BOLD}Tokens by Model{RESET}"]
+        for m_id, m_tok in top_models:
+            filled = max(1, int((m_tok / max_m) * bar_w))
+            bar = f"{NV_GREEN}{'█' * filled}{DARK_GRAY}{'░' * (bar_w - filled)}{RESET}"
+            name = short_model(m_id)[:32].ljust(32)
+            m_lines.append(f"  {WHITE}{name}{RESET} {bar} {NV_LIME}{fmt_tokens(m_tok):>8}{RESET}")
+        print()
+        draw_box(m_lines, border_color=NV_DEEP)
+    print()
 
 
 def print_sessions_table(sessions: list[dict], current_id: str) -> None:
     if not sessions:
         print(f"{DIM}No saved conversations found yet.{RESET}")
         return
-    print(f"\n{BOLD}Saved Conversations:{RESET}")
+    print(f"\n{NV_GREEN}{BOLD}Saved Conversations:{RESET}")
     for i, s in enumerate(sessions, 1):
-        mark = f" {GREEN}*(current){RESET}" if s["id"] == current_id else ""
+        mark = f" {NV_GREEN}*(current){RESET}" if s["id"] == current_id else ""
         dt = s.get("updated_at", "")[:16].replace("T", " ")
         print(
-            f"  {CYAN}{i:2d}.{RESET} {WHITE}{s['title']}{RESET}{mark}\n"
+            f"  {NV_LIME}{i:2d}.{RESET} {WHITE}{s['title']}{RESET}{mark}\n"
             f"      {GRAY}id:{s['id']} · {dt} · {s.get('turns', 0)} turns · {short_cwd(Path(s.get('cwd', '.')))}{RESET}"
         )
     print(f"\n{DIM}Use /resume <number or id> to load a conversation.{RESET}\n")
@@ -165,7 +301,7 @@ class Spinner:
         while not self._stop_event.is_set():
             elapsed = time.monotonic() - self._start
             frame = self.FRAMES[idx % len(self.FRAMES)]
-            sys.stdout.write(f"\r\033[2K{ORANGE}{frame}{RESET} {DIM}{self.label} ({elapsed:.1f}s){RESET}")
+            sys.stdout.write(f"\r\033[2K{NV_GREEN}{frame}{RESET} {DIM}{self.label} ({elapsed:.1f}s){RESET}")
             sys.stdout.flush()
             idx += 1
             time.sleep(0.08)
@@ -182,8 +318,8 @@ class Spinner:
 
 
 def print_route_badge(tier: str, model: str, reason: str, ms: float) -> None:
-    color = {"fast": CYAN, "smart": GREEN, "heavy": ORANGE, "vision": YELLOW}.get(tier, WHITE)
-    icon = {"fast": "⚡", "smart": "🧠", "heavy": "🔥", "vision": "👁"}.get(tier, "•")
+    color = {"fast": CYAN, "smart": NV_GREEN, "heavy": NV_LIME, "vision": YELLOW}.get(tier, WHITE)
+    icon = {"fast": "⚡", "smart": "◆", "heavy": "🔥", "vision": "👁"}.get(tier, "•")
     print(f"{DIM}{icon} Route [{RESET}{color}{tier}{RESET}{DIM}] → {short_model(model)} ({reason}, {ms:.0f}ms){RESET}")
 
 
@@ -222,11 +358,11 @@ def format_tool_header(name: str, args: dict) -> str:
 
     if len(preview) > 68:
         preview = preview[:65] + "…"
-    return f"{ORANGE}●{RESET} {BOLD}{name}{RESET}{GRAY}({preview}){RESET}"
+    return f"{NV_GREEN}●{RESET} {BOLD}{name}{RESET}{GRAY}({preview}){RESET}"
 
 
 def print_tool_result(ok: bool, summary: str, body: str = "", max_lines: int = 12) -> None:
-    icon = f"{GREEN}✓{RESET}" if ok else f"{RED}✗{RESET}"
+    icon = f"{NV_GREEN}✓{RESET}" if ok else f"{RED}✗{RESET}"
     print(f"  {GRAY}⎿{RESET}  {icon} {summary}")
     if body:
         lines = body.rstrip().splitlines()
@@ -254,7 +390,7 @@ def print_diff_preview(path: str, old_text: str, new_text: str, max_lines: int =
         return
     for ln in diff[:max_lines]:
         if ln.startswith("+") and not ln.startswith("+++"):
-            print(f"     {GREEN}{ln}{RESET}")
+            print(f"     {NV_GREEN}{ln}{RESET}")
         elif ln.startswith("-") and not ln.startswith("---"):
             print(f"     {RED}{ln}{RESET}")
         elif ln.startswith("@@"):
@@ -270,7 +406,7 @@ def ask_permission(action_desc: str) -> str:
         return "no"
     prompt = (
         f"  {YELLOW}⚠ Allow?{RESET} {DIM}{action_desc}{RESET}\n"
-        f"  {BOLD}[y]{RESET}es  {BOLD}[n]{RESET}o  {BOLD}[a]{RESET}lways this tool  {BOLD}[Y]{RESET}olo (approve all): "
+        f"  {NV_GREEN}{BOLD}[y]{RESET}es  {BOLD}[n]{RESET}o  {BOLD}[a]{RESET}lways this tool  {BOLD}[Y]{RESET}olo (approve all): "
     )
     while True:
         try:
@@ -292,7 +428,7 @@ def ask_permission(action_desc: str) -> str:
 def format_inline_md(line: str) -> str:
     if not IS_TTY:
         return line
-    line = re.sub(r"`([^`]+)`", rf"{CYAN}\1{RESET}", line)
+    line = re.sub(r"`([^`]+)`", rf"{NV_LIME}\1{RESET}", line)
     line = re.sub(r"\*\*([^*]+)\*\*", rf"{BOLD}\1{RESET}", line)
     return line
 
@@ -305,7 +441,7 @@ class StreamMarkdownPrinter:
 
     def feed(self, text: str) -> None:
         if not self._started:
-            sys.stdout.write(f"{ORANGE}✻{RESET} ")
+            sys.stdout.write(f"{NV_GREEN}◆{RESET} ")
             self._started = True
         self._buf += text
         while "\n" in self._buf:
@@ -319,20 +455,20 @@ class StreamMarkdownPrinter:
             if not self._in_code:
                 self._in_code = True
                 lang = stripped[3:].strip() or "code"
-                print(f"{GRAY}┌─ {CYAN}{lang}{GRAY} {'─' * max(10, 44 - len(lang))}{RESET}")
+                print(f"{NV_FOREST}┌─ {NV_GREEN}{lang}{NV_FOREST} {'─' * max(10, 46 - len(lang))}{RESET}")
             else:
                 self._in_code = False
-                print(f"{GRAY}└{'─' * 48}{RESET}")
+                print(f"{NV_FOREST}└{'─' * 50}{RESET}")
             return
         if self._in_code:
-            print(f"{GRAY}│{RESET} {BG_CODE}{line}{RESET}")
+            print(f"{NV_FOREST}│{RESET} {BG_CODE}{line}{RESET}")
             return
         if line.startswith("### "):
-            print(f"{BOLD}{CYAN}{line[4:]}{RESET}")
+            print(f"{BOLD}{NV_MINT}{line[4:]}{RESET}")
         elif line.startswith("## "):
-            print(f"{BOLD}{ORANGE}{line[3:]}{RESET}")
+            print(f"{BOLD}{NV_GREEN}{line[3:]}{RESET}")
         elif line.startswith("# "):
-            print(f"{BOLD}{WHITE}{line[2:]}{RESET}")
+            print(f"{BOLD}{NV_LIME}{line[2:]}{RESET}")
         else:
             print(format_inline_md(line))
 
@@ -341,7 +477,8 @@ class StreamMarkdownPrinter:
             self._emit_line(self._buf)
             self._buf = ""
         if self._in_code:
-            print(f"{GRAY}└{'─' * 48}{RESET}")
+            print(f"{NV_FOREST}└{'─' * 50}{RESET}")
             self._in_code = False
         if self._started:
             sys.stdout.flush()
+            
