@@ -8,7 +8,7 @@ def fetch_models(api_key: str, base_url: str, search: str = "") -> list[str]:
     url = f"{base_url.rstrip('/')}/models"
     headers = {
         "Accept": "application/json",
-        "User-Agent": "nvchat-cli/2.0",
+        "User-Agent": "nvchat-cli/2.1",
     }
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -40,6 +40,21 @@ def _format_http_error(e: urllib.error.HTTPError) -> str:
     return f"HTTP {e.code}: {detail}"
 
 
+def _estimate_prompt_tokens(messages: list[dict]) -> int:
+    chars = 0
+    for m in messages:
+        c = m.get("content") or ""
+        if isinstance(c, list):
+            for part in c:
+                if isinstance(part, dict):
+                    chars += len(part.get("text", ""))
+                    if part.get("type") == "image_url":
+                        chars += 2400
+        else:
+            chars += len(str(c))
+    return max(1, chars // 4)
+
+
 def chat_completion(
     api_key: str,
     base_url: str,
@@ -53,10 +68,11 @@ def chat_completion(
     on_thinking: Callable[[str], None] | None = None,
     on_content: Callable[[str], None] | None = None,
     timeout: int = 180,
+    _include_usage: bool = True,
 ) -> dict:
     """
     Calls OpenAI-compatible NVIDIA NIM /chat/completions endpoint.
-    Returns {"content": str, "reasoning": str, "tool_calls": list[dict]}.
+    Returns {"content": str, "reasoning": str, "tool_calls": list[dict], "usage": dict}.
     """
     url = f"{base_url.rstrip('/')}/chat/completions"
     payload: dict = {
@@ -66,10 +82,11 @@ def chat_completion(
         "max_tokens": max_tokens,
         "stream": stream,
     }
+    if stream and _include_usage:
+        payload["stream_options"] = {"include_usage": True}
     if tools:
         payload["tools"] = tools
         payload["tool_choice"] = "auto"
-
     if not enable_thinking:
         payload["chat_template_kwargs"] = {"enable_thinking": False}
 
@@ -80,7 +97,7 @@ def chat_completion(
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
             "Accept": "text/event-stream" if stream else "application/json",
-            "User-Agent": "nvchat-cli/2.0",
+            "User-Agent": "nvchat-cli/2.1",
         },
         method="POST",
     )
@@ -98,15 +115,22 @@ def chat_completion(
         reasoning = msg.get("reasoning_content") or ""
         content = msg.get("content") or ""
         tool_calls = msg.get("tool_calls") or []
+        usage = data.get("usage") or {}
+        if not usage:
+            p_tok = _estimate_prompt_tokens(messages)
+            c_tok = max(1, (len(content) + len(reasoning)) // 4)
+            usage = {"prompt_tokens": p_tok, "completion_tokens": c_tok, "total_tokens": p_tok + c_tok}
+
         if reasoning and on_thinking:
             on_thinking(reasoning)
         if content and on_content:
             on_content(content)
-        return {"content": content, "reasoning": reasoning, "tool_calls": tool_calls}
+        return {"content": content, "reasoning": reasoning, "tool_calls": tool_calls, "usage": usage}
 
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
     tc_acc: dict[int, dict] = {}
+    usage_data: dict = {}
 
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -121,6 +145,9 @@ def chat_completion(
                     chunk = json.loads(data_str)
                 except json.JSONDecodeError:
                     continue
+
+                if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
+                    usage_data = chunk["usage"]
 
                 choices = chunk.get("choices")
                 if not choices:
@@ -149,9 +176,8 @@ def chat_completion(
                                 "type": item.get("type") or "function",
                                 "function": {"name": "", "arguments": ""},
                             }
-                        else:
-                            if item.get("id"):
-                                tc_acc[idx]["id"] = item["id"]
+                        elif item.get("id"):
+                            tc_acc[idx]["id"] = item["id"]
                         fn = item.get("function") or {}
                         if fn.get("name"):
                             tc_acc[idx]["function"]["name"] += fn["name"]
@@ -159,14 +185,41 @@ def chat_completion(
                             tc_acc[idx]["function"]["arguments"] += fn["arguments"]
 
     except urllib.error.HTTPError as e:
-        raise RuntimeError(_format_http_error(e)) from e
+        err_str = _format_http_error(e)
+        if _include_usage and e.code in (400, 422) and "stream_options" in err_str.lower():
+            return chat_completion(
+                api_key=api_key,
+                base_url=base_url,
+                model=model,
+                messages=messages,
+                tools=tools,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                stream=stream,
+                enable_thinking=enable_thinking,
+                on_thinking=on_thinking,
+                on_content=on_content,
+                timeout=timeout,
+                _include_usage=False,
+            )
+        raise RuntimeError(err_str) from e
     except urllib.error.URLError as e:
         raise RuntimeError(f"Network error: {e.reason}") from e
 
     ordered_calls = [tc_acc[k] for k in sorted(tc_acc.keys())]
+    full_content = "".join(content_parts)
+    full_reasoning = "".join(reasoning_parts)
+
+    if not usage_data:
+        p_tok = _estimate_prompt_tokens(messages)
+        tc_chars = sum(len(json.dumps(tc)) for tc in ordered_calls)
+        c_tok = max(1, (len(full_content) + len(full_reasoning) + tc_chars) // 4)
+        usage_data = {"prompt_tokens": p_tok, "completion_tokens": c_tok, "total_tokens": p_tok + c_tok}
+
     return {
-        "content": "".join(content_parts),
-        "reasoning": "".join(reasoning_parts),
+        "content": full_content,
+        "reasoning": full_reasoning,
         "tool_calls": ordered_calls,
+        "usage": usage_data,
     }
-  
+    
