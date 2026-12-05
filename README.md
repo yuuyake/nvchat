@@ -45,7 +45,4 @@ rm -rf ~/nvchat ~/.config/nvchat /tmp/nvchat_sessions /tmp/nvchat_screens
 ```
 
 ** Preview of the cli tool working **
-<video controls>
-  <source src="https://github.com/yuuyake/nvchat/blob/main/Repo%20Stuff/New%20project.webm" type="video/webm">
-</video>
-
+[New project.webm](https://github.com/user-attachments/assets/44643a02-d048-48c0-973f-59ca94e84d64)
