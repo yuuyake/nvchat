@@ -1,4 +1,3 @@
-cat << 'EOF' > ~/nvchat/nvchat_cli/usage.py
 import json
 from collections import defaultdict
 from datetime import date, datetime, timedelta
@@ -103,7 +102,6 @@ def compute_stats() -> dict:
     peak_month = max(monthly_totals.items(), key=lambda x: x[1], default=("—", 0))
     peak_year = max(yearly_totals.items(), key=lambda x: x[1], default=("—", 0))
 
-    # Format peak month nicely (e.g. "2026-12 (Dec 2026)")
     if peak_month[0] != "—":
         try:
             pm_label = datetime.strptime(peak_month[0], "%Y-%m").strftime("%b %Y")
@@ -111,7 +109,6 @@ def compute_stats() -> dict:
         except ValueError:
             pass
 
-    # Current streak (counting today, or starting yesterday if today is 0 so far)
     streak = 0
     cursor = today if today in active_dates else (today - timedelta(days=1))
     while cursor in active_dates:
@@ -136,4 +133,4 @@ def compute_stats() -> dict:
         "peak_month": peak_month,
         "peak_year": peak_year,
     }
-EOF
+    
