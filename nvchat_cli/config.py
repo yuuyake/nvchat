@@ -1,4 +1,3 @@
-cat << 'EOF' > ~/nvchat/nvchat_cli/config.py
 import getpass
 import json
 import os
@@ -80,4 +79,4 @@ def get_api_key(cfg: dict, force_prompt: bool = False, required: bool = True) ->
         save_config(cfg)
         print(f"Saved key to {CONFIG_FILE} (chmod 600).")
     return key
-EOF
+    
