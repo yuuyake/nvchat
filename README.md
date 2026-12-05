@@ -46,4 +46,4 @@ rm -rf ~/nvchat ~/.config/nvchat /tmp/nvchat_sessions /tmp/nvchat_screens
 
 **Showcase of the cli tool working** (idk why but the video froze up in 3x speed thing, ill try to provide a better video soon)
 
-[Showcase](https://github.com/user-attachments/assets/44643a02-d048-48c0-973f-59ca94e84d64)
+Showcase soon
