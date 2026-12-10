@@ -88,6 +88,34 @@ def visible_len(text: str) -> int:
     return len(strip_ansi(text))
 
 
+def truncate_ansi(text: str, max_len: int) -> str:
+    if max_len <= 0:
+        return ""
+    if visible_len(text) <= max_len:
+        return text
+    out: list[str] = []
+    vis = 0
+    pos = 0
+    limit = max(1, max_len - 1)
+    for m in ANSI_RE.finditer(text):
+        chunk = text[pos : m.start()]
+        for ch in chunk:
+            if vis >= limit:
+                out.append("…" + RESET)
+                return "".join(out)
+            out.append(ch)
+            vis += 1
+        out.append(m.group(0))
+        pos = m.end()
+    for ch in text[pos:]:
+        if vis >= limit:
+            out.append("…" + RESET)
+            return "".join(out)
+        out.append(ch)
+        vis += 1
+    return "".join(out)
+
+
 def full_term_width(default: int = 92) -> int:
     try:
         cols = os.get_terminal_size().columns
@@ -132,9 +160,8 @@ def draw_box(lines: list[str], border_color: str = NV_EMERALD, title: str = "") 
     for line in lines:
         vlen = visible_len(line)
         if vlen > inner:
-            plain = strip_ansi(line)
-            line = plain[: inner - 1] + "…"
-            vlen = len(line)
+            line = truncate_ansi(line, inner)
+            vlen = visible_len(line)
         pad = " " * max(0, inner - vlen)
         print(f"{border_color}│{RESET} {line}{pad} {border_color}│{RESET}")
     print(f"{border_color}╰" + "─" * (w - 2) + f"╯{RESET}")
@@ -189,24 +216,32 @@ def print_banner(router_mode: str, tiers: dict[str, str], active_model: str, cwd
 
     w = full_term_width()
     logo_width = max(len(ln) for ln in NVIDIA_ASCII_LOGO)
+    gap = 4
+    avail_right = w - logo_width - gap - 1
     start_row = (len(NVIDIA_ASCII_LOGO) - len(info_lines)) // 2
 
     print()
-    if w >= logo_width + 62:
+    if avail_right >= 32:
+        # Text strictly to the right of the logo, clipped so it never wraps over or below
         for idx, raw_line in enumerate(NVIDIA_ASCII_LOGO):
             padded_logo = raw_line.ljust(logo_width)
             colored_logo = _color_nv_logo_line(padded_logo)
             info_idx = idx - start_row
             if 0 <= info_idx < len(info_lines):
-                print(f"{colored_logo}    {info_lines[info_idx]}")
+                right_txt = truncate_ansi(info_lines[info_idx], avail_right)
+                print(f"{colored_logo}{' ' * gap}{right_txt}")
             else:
                 print(colored_logo)
     else:
+        # Small/narrow window fallback: stack info cleanly underneath the logo
         for raw_line in NVIDIA_ASCII_LOGO:
-            print(_color_nv_logo_line(raw_line))
+            if len(raw_line) <= w:
+                print(_color_nv_logo_line(raw_line))
+            else:
+                print(_color_nv_logo_line(raw_line[:w]))
         print()
         for ln in info_lines:
-            print(f"  {ln}")
+            print(f"  {truncate_ansi(ln, w - 3)}")
     print()
 
 
