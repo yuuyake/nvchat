@@ -9,6 +9,7 @@ import time
 from datetime import date, timedelta
 from pathlib import Path
 
+from . import __version__
 from .usage import fmt_tokens
 
 IS_TTY = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
@@ -205,7 +206,7 @@ def print_banner(router_mode: str, tiers: dict[str, str], active_model: str, cwd
     streak = stats.get("streak", 0)
 
     info_lines = [
-        f"{BOLD}{WHITE}nvchat{RESET} {NV_MINT}v2.2.0{RESET} {GRAY}· NVIDIA NIM{RESET}",
+        f"{BOLD}{WHITE}nvchat{RESET} {NV_MINT}v{__version__}{RESET} {YELLOW}[BETA]{RESET} {GRAY}· NVIDIA NIM{RESET}",
         f"{GRAY}{route_label}{RESET}",
         f"{GRAY}{loc}{RESET}",
         f"{DARK_GRAY}build.nvidia.com · session {session_id}{RESET}",
@@ -222,7 +223,6 @@ def print_banner(router_mode: str, tiers: dict[str, str], active_model: str, cwd
 
     print()
     if avail_right >= 32:
-        # Text strictly to the right of the logo, clipped so it never wraps over or below
         for idx, raw_line in enumerate(NVIDIA_ASCII_LOGO):
             padded_logo = raw_line.ljust(logo_width)
             colored_logo = _color_nv_logo_line(padded_logo)
@@ -233,7 +233,6 @@ def print_banner(router_mode: str, tiers: dict[str, str], active_model: str, cwd
             else:
                 print(colored_logo)
     else:
-        # Small/narrow window fallback: stack info cleanly underneath the logo
         for raw_line in NVIDIA_ASCII_LOGO:
             if len(raw_line) <= w:
                 print(_color_nv_logo_line(raw_line))
