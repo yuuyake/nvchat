@@ -1,6 +1,8 @@
-# nvchat
+# nvchat 
+<img width="2520" height="1440" alt="image" src="https://github.com/user-attachments/assets/4341d0cd-6fc4-4400-9814-9c062b617eb4" />
 
-CLI tool for talking to [build.nvidia.com](https://build.nvidia.com) AIs on le Terminal.
+
+CLI tool for talking to [build.nvidia.com](https://build.nvidia.com) AIs on le terminal.
 
 ## Download & Install
 
@@ -28,6 +30,13 @@ Or export it in `~/.bashrc`:
 export NVIDIA_API_KEY="nvapi-your-key-here"
 ```
 
+## Update
+
+```bash
+nvchat --update
+```
+*(Or type `/update` inside `nvchat`.)*
+
 ## Uninstall
 
 **Remove `nvchat` (keep your saved API key & conversations):**
@@ -44,6 +53,6 @@ rm -f ~/.local/bin/nvchat
 rm -rf ~/nvchat ~/.config/nvchat /tmp/nvchat_sessions /tmp/nvchat_screens
 ```
 
-**Showcase of the cli tool working** (idk why but the video froze up in 3x speed thing, ill try to provide a better video soon)
+## Showcase
 
-Showcase soon
+*Showcase video coming soon *
