@@ -1,0 +1,179 @@
+import hashlib
+import importlib.util
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+from .ui import BOLD, DIM, GRAY, NV_EMERALD, NV_GREEN, NV_LIME, NV_MINT, RED, RESET, YELLOW, draw_box
+
+REPO_DIR = Path(__file__).resolve().parent.parent
+REQ_FILE = REPO_DIR / "requirements.txt"
+VENV_DIR = Path.home() / ".local" / "share" / "nvchat" / "venv"
+VENV_PY = VENV_DIR / "bin" / "python3"
+REQ_HASH_FILE = VENV_DIR / ".req_sha256"
+
+APT_BIN_CHECKS = {
+    "xdotool": "xdotool",
+    "scrot": "scrot",
+    "wmctrl": "wmctrl",
+    "tmux": "tmux",
+}
+
+PY_MODULE_TO_PIP = {
+    "pyautogui": "pyautogui",
+    "pynput": "pynput",
+    "cv2": "opencv-python-headless",
+    "PIL": "pillow",
+}
+
+
+def _req_hash() -> str:
+    if REQ_FILE.exists():
+        return hashlib.sha256(REQ_FILE.read_bytes()).hexdigest()[:16]
+    return ""
+
+
+def _venv_has_module(mod_name: str) -> bool:
+    if Path(sys.prefix) == VENV_DIR:
+        return importlib.util.find_spec(mod_name) is not None
+    if not VENV_PY.exists():
+        return False
+    res = subprocess.run(
+        [str(VENV_PY), "-c", f"import importlib.util, sys; sys.exit(0 if importlib.util.find_spec({mod_name!r}) else 1)"],
+        capture_output=True,
+    )
+    return res.returncode == 0
+
+
+def check_missing() -> tuple[list[str], list[str]]:
+    """Returns (missing_apt_packages, missing_pip_packages)."""
+    missing_apt: list[str] = []
+    for binary, pkg in APT_BIN_CHECKS.items():
+        if not shutil.which(binary):
+            missing_apt.append(pkg)
+
+    if importlib.util.find_spec("tkinter") is None:
+        missing_apt.append("python3-tk")
+    if importlib.util.find_spec("venv") is None or importlib.util.find_spec("ensurepip") is None:
+        missing_apt.append("python3-venv")
+
+    missing_pip: list[str] = []
+    if not VENV_PY.exists():
+        missing_pip = list(PY_MODULE_TO_PIP.values())
+    else:
+        for mod, pip_name in PY_MODULE_TO_PIP.items():
+            if not _venv_has_module(mod):
+                missing_pip.append(pip_name)
+        if REQ_FILE.exists():
+            cur_h = _req_hash()
+            old_h = REQ_HASH_FILE.read_text(encoding="utf-8").strip() if REQ_HASH_FILE.exists() else ""
+            if cur_h and cur_h != old_h and not missing_pip:
+                missing_pip = ["requirements.txt"]
+
+    return sorted(set(missing_apt)), missing_pip
+
+
+def ensure_dependencies(auto_confirm: bool = False, reexec_into_venv: bool = True) -> bool:
+    """
+    Fast preflight check on startup and after /update.
+    Installs missing apt/pip packages if needed, and re-execs into venv if outside it.
+    Returns True if everything is ready.
+    """
+    missing_apt, missing_pip = check_missing()
+
+    if not missing_apt and not missing_pip:
+        if reexec_into_venv and VENV_PY.exists() and Path(sys.prefix) != VENV_DIR and os.environ.get("NVCHAT_IN_VENV") != "1":
+            os.environ["NVCHAT_IN_VENV"] = "1"
+            os.execv(str(VENV_PY), [str(VENV_PY), str(REPO_DIR / "nvchat"), *sys.argv[1:]])
+        return True
+
+    print(f"\n{YELLOW}{BOLD}⚠ Missing nvchat dependencies detected:{RESET}")
+    if missing_apt:
+        print(f"  {GRAY}System (apt):{RESET} {', '.join(missing_apt)}")
+    if missing_pip:
+        print(f"  {GRAY}Python (venv):{RESET} {', '.join(missing_pip)}")
+
+    if not auto_confirm:
+        if not sys.stdin.isatty():
+            print(f"{RED}Run 'nvchat --check' interactively to install missing packages.{RESET}", file=sys.stderr)
+            return False
+        ans = input(f"\n{NV_GREEN}Install missing packages now? [Y/n]: {RESET}").strip().lower()
+        if ans not in ("", "y", "yes"):
+            print(f"{YELLOW}Skipping install — falling back to basic tools where needed.{RESET}\n")
+            return False
+
+    if missing_apt:
+        print(f"\n{NV_MINT}==> Installing apt packages: {' '.join(missing_apt)}{RESET}")
+        r1 = subprocess.run(["sudo", "apt", "update"])
+        r2 = subprocess.run(["sudo", "apt", "install", "-y", *missing_apt])
+        if r1.returncode != 0 or r2.returncode != 0:
+            print(f"{RED}apt install failed.{RESET}")
+            return False
+
+    if missing_pip or not VENV_PY.exists():
+        print(f"\n{NV_MINT}==> Setting up venv in {VENV_DIR}...{RESET}")
+        VENV_DIR.parent.mkdir(parents=True, exist_ok=True)
+        if not VENV_PY.exists():
+            vr = subprocess.run([sys.executable, "-m", "venv", str(VENV_DIR)])
+            if vr.returncode != 0:
+                print(f"{RED}Failed to create venv.{RESET}")
+                return False
+
+        pip_bin = str(VENV_DIR / "bin" / "pip")
+        subprocess.run([pip_bin, "install", "--upgrade", "pip"], check=False)
+        if REQ_FILE.exists():
+            pr = subprocess.run([pip_bin, "install", "-r", str(REQ_FILE)])
+        else:
+            pr = subprocess.run([pip_bin, "install", *PY_MODULE_TO_PIP.values()])
+        if pr.returncode != 0:
+            print(f"{RED}pip install failed.{RESET}")
+            return False
+        if REQ_FILE.exists():
+            REQ_HASH_FILE.write_text(_req_hash() + "\n", encoding="utf-8")
+
+    print(f"{NV_GREEN}✓ All dependencies installed!{RESET}\n")
+
+    if reexec_into_venv and VENV_PY.exists() and Path(sys.prefix) != VENV_DIR and os.environ.get("NVCHAT_IN_VENV") != "1":
+        os.environ["NVCHAT_IN_VENV"] = "1"
+        os.execv(str(VENV_PY), [str(VENV_PY), str(REPO_DIR / "nvchat"), *sys.argv[1:]])
+
+    return True
+
+
+def print_doctor_report() -> None:
+    rows = [
+        f"{NV_GREEN}{BOLD}◆ nvchat Environment & Backend Check{RESET}",
+        f"  {GRAY}Python      {RESET}{sys.executable}",
+        f"  {GRAY}In Venv     {RESET}{NV_GREEN if Path(sys.prefix) == VENV_DIR else YELLOW}{Path(sys.prefix) == VENV_DIR}{RESET} {DIM}({sys.prefix}){RESET}",
+        f"  {GRAY}DISPLAY     {RESET}{os.environ.get('DISPLAY', '(unset)')}  {GRAY}Session:{RESET} {os.environ.get('XDG_SESSION_TYPE', 'unknown')}",
+        "",
+    ]
+
+    for mod, label in [("pyautogui", "PyAutoGUI"), ("pynput", "pynput"), ("cv2", "OpenCV"), ("PIL", "Pillow"), ("tkinter", "Tkinter")]:
+        ok = importlib.util.find_spec(mod) is not None
+        status = f"{NV_GREEN}✓ installed{RESET}" if ok else f"{RED}✗ missing{RESET}"
+        rows.append(f"  {GRAY}{label:<12}{RESET}{status}")
+
+    for b in ("xdotool", "scrot", "wmctrl", "tmux"):
+        ok = shutil.which(b) is not None
+        status = f"{NV_GREEN}✓ installed{RESET}" if ok else f"{RED}✗ missing{RESET}"
+        rows.append(f"  {GRAY}{b:<12}{RESET}{status}")
+
+    # Test actual GUI import when DISPLAY is present
+    if os.environ.get("DISPLAY"):
+        rows.append("")
+        for label, stmt in [
+            ("PyAutoGUI X11", "import pyautogui; pyautogui.size()"),
+            ("pynput X11", "from pynput import mouse, keyboard; mouse.Controller().position"),
+            ("OpenCV", "import cv2; cv2.__version__"),
+        ]:
+            try:
+                exec(stmt, {})
+                rows.append(f"  {GRAY}{label:<14}{RESET}{NV_LIME}✓ active{RESET}")
+            except Exception as e:
+                rows.append(f"  {GRAY}{label:<14}{RESET}{RED}✗ {type(e).__name__}: {e}{RESET}")
+
+    draw_box(rows, border_color=NV_EMERALD)
+    print()
