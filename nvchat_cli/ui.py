@@ -46,11 +46,15 @@ def visible_len(text: str) -> int:
 
 
 def full_term_width(default: int = 92) -> int:
-    return max(50, shutil.get_terminal_size((default, 24)).columns)
+    try:
+        cols = os.get_terminal_size().columns
+    except OSError:
+        cols = shutil.get_terminal_size((default, 24)).columns
+    return max(50, cols)
 
 
 def term_width(default: int = 92) -> int:
-    cols = shutil.get_terminal_size((default, 24)).columns
+    cols = full_term_width(default)
     return max(60, min(cols, 114))
 
 
@@ -115,35 +119,37 @@ def _mini_spark_heatmap(daily: dict, days: int = 14) -> str:
 
 
 def print_banner(router_mode: str, tiers: dict[str, str], active_model: str, cwd: Path, perm_mode: str, effort: str, session_id: str, stats: dict) -> None:
-    """Claude Code-style minimal header with NVIDIA green pixel mascot."""
+    """NVIDIA-themed minimal header with NVIDIA Eye ASCII/block logo."""
     branch = get_git_branch(cwd)
     loc = short_cwd(cwd) + (f" ({branch})" if branch else "")
 
     if router_mode == "auto":
-        route_label = f"Smart Router (⚡ {short_model(tiers['fast'])} · {short_model(tiers['smart'])})"
+        route_label = f"Smart Router (✦ {short_model(tiers['fast'])} · {short_model(tiers['smart'])})"
     elif router_mode in ("fast", "smart", "heavy", "vision"):
         route_label = f"{router_mode.title()} Router ({short_model(tiers[router_mode])})"
     else:
         route_label = f"Manual ({short_model(active_model)})"
 
-    # 3-row pixel mascot matching Claude Code CLI style in NVIDIA Green
-    print()
-    print(f" {NV_GREEN}▐▛███▜▌{RESET}   {BOLD}{WHITE}nvchat{RESET} {GRAY}v2.2.0{RESET}")
-    print(f" {NV_GREEN}▝▜█████▛▘{RESET}  {GRAY}{route_label} · build.nvidia.com{RESET}")
-    print(f"   {NV_EMERALD}▘▘ ▝▝{RESET}    {GRAY}{loc}{RESET}")
-    print()
-
     spark = _mini_spark_heatmap(stats.get("daily", {}), days=14)
     today_t = fmt_tokens(stats.get("today_tokens", 0))
     peak_d = fmt_tokens(stats.get("peak_day", ("—", 0))[1])
     streak = stats.get("streak", 0)
+
+    # NVIDIA spiral eye logo in NVIDIA green + bright white/lime inner coil
+    print()
+    print(f"  {NV_GREEN}▄██████▄{RESET}    {BOLD}{WHITE}nvchat{RESET} {NV_MINT}v2.2.0{RESET} {GRAY}· NVIDIA NIM{RESET}")
+    print(f" {NV_GREEN}█▀ {WHITE}▄██▄{NV_GREEN} ▀█{RESET}   {GRAY}{route_label}{RESET}")
+    print(f" {NV_GREEN}█  {WHITE}▀██▄█▀{RESET}    {GRAY}{loc}{RESET}")
+    print(f"  {NV_EMERALD}▀▀████▀{RESET}     {DARK_GRAY}build.nvidia.com · session {session_id}{RESET}")
+    print()
+
     print(
         f" {GRAY}Tokens:{RESET} {spark} {GRAY}today {NV_GREEN}{today_t}{RESET} · "
         f"{GRAY}peak/day {NV_LIME}{peak_d}{RESET} · {GRAY}streak {WHITE}{streak}d{RESET} "
         f"{DARK_GRAY}(/stats for heatmap){RESET}"
     )
     print(
-        f" {DARK_GRAY}Session {session_id} · effort:{effort} · mode:{perm_mode} · "
+        f" {DARK_GRAY}effort:{effort} · mode:{perm_mode} · "
         f"type / for commands, @ for files & tiers{RESET}"
     )
     print()
@@ -305,7 +311,7 @@ class Spinner:
 
 def print_route_badge(tier: str, model: str, reason: str, ms: float) -> None:
     color = {"fast": CYAN, "smart": NV_GREEN, "heavy": NV_LIME, "vision": YELLOW}.get(tier, WHITE)
-    icon = {"fast": "⚡", "smart": "◆", "heavy": "🔥", "vision": "👁"}.get(tier, "•")
+    icon = {"fast": "✦", "smart": "◆", "heavy": "▲", "vision": "◎"}.get(tier, "•")
     print(f"{DIM}{icon} Route [{RESET}{color}{tier}{RESET}{DIM}] → {short_model(model)} ({reason}, {ms:.0f}ms){RESET}")
 
 
@@ -463,3 +469,4 @@ class StreamMarkdownPrinter:
             self._in_code = False
         if self._started:
             sys.stdout.flush()
+            
