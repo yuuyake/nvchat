@@ -1191,4 +1191,3 @@ class ToolExecutor:
             if len(hits) >= 80:
                 break
         return True, f"{len(hits)} matches", "\n".join(hits) or "(no matches)"
-        
