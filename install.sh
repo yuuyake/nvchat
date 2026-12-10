@@ -3,11 +3,26 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="${HOME}/.local/bin"
+VENV_DIR="${HOME}/.local/share/nvchat/venv"
 
-chmod +x "${SCRIPT_DIR}/nvchat"
+echo "==> Installing Linux Mint system dependencies (requires sudo)..."
+sudo apt update
+sudo apt install -y python3-venv python3-tk python3-dev xdotool scrot wmctrl tmux
+
+echo "==> Setting up isolated Python environment in ${VENV_DIR}..."
+mkdir -p "$(dirname "${VENV_DIR}")"
+python3 -m venv "${VENV_DIR}"
+"${VENV_DIR}/bin/pip" install --upgrade pip
+"${VENV_DIR}/bin/pip" install pyautogui pynput opencv-python-headless pillow
+
+echo "==> Verifying installed libraries..."
+"${VENV_DIR}/bin/python3" -c "import cv2, PIL; print('OpenCV:', cv2.__version__, '| Pillow:', PIL.__version__)"
+
+chmod +x "${SCRIPT_DIR}/nvchat" "${SCRIPT_DIR}/install.sh"
 mkdir -p "${BIN_DIR}"
 ln -sf "${SCRIPT_DIR}/nvchat" "${BIN_DIR}/nvchat"
 
+echo ""
 echo "Installed: ${BIN_DIR}/nvchat -> ${SCRIPT_DIR}/nvchat"
 
 case ":${PATH}:" in
@@ -15,8 +30,8 @@ case ":${PATH}:" in
     echo "Ready! Run 'nvchat --set-key' or 'nvchat' to start."
     ;;
   *)
-    echo ""
-    echo "Note: ${BIN_DIR} is not currently in your PATH."
-    echo "On Linux Mint, log out and back in (or run: export PATH=\"\$HOME/.local/bin:\$PATH\")"
+    echo "Adding ${BIN_DIR} to ~/.bashrc..."
+    grep -qxF 'export PATH="$HOME/.local/bin:$PATH"' "${HOME}/.bashrc" || echo 'export PATH="$HOME/.local/bin:$PATH"' >> "${HOME}/.bashrc"
+    echo "Run: source ~/.bashrc && nvchat --set-key"
     ;;
 esac
