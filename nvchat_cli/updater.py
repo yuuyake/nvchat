@@ -4,6 +4,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from .deps import ensure_dependencies
 from .ui import BOLD, DIM, GRAY, NV_GREEN, NV_LIME, RED, RESET, YELLOW, Spinner
 
 REPO_DIR = Path(__file__).resolve().parent.parent
@@ -21,7 +22,8 @@ def _git(args: list[str], timeout: int = 30) -> subprocess.CompletedProcess:
 
 def run_update(force: bool = False) -> tuple[bool, str]:
     """
-    Pulls latest updates from git origin into REPO_DIR.
+    Pulls latest updates from git origin into REPO_DIR,
+    then checks and installs any missing system/Python packages.
     Returns (was_updated, message).
     """
     if not shutil.which("git"):
@@ -74,6 +76,7 @@ def run_update(force: bool = False) -> tuple[bool, str]:
 
     if local_sha and remote_sha and local_sha == remote_sha:
         print(f"{NV_GREEN}✓ Already up to date{RESET} {GRAY}({branch} @ {local_sha[:7]}){RESET}")
+        ensure_dependencies(auto_confirm=True, reexec_into_venv=False)
         return False, "already up to date"
 
     log = _git(["log", "--oneline", f"{local_sha}..{upstream}"])
@@ -100,6 +103,9 @@ def run_update(force: bool = False) -> tuple[bool, str]:
         print(f"{RED}Syntax error after update:{RESET} {e}")
         return False, str(e)
 
+    ensure_dependencies(auto_confirm=True, reexec_into_venv=False)
+
     new_sha = _git(["rev-parse", "--short", "HEAD"]).stdout.strip()
     print(f"{NV_GREEN}✓ Updated nvchat to {new_sha}{RESET}")
     return True, new_sha
+    
