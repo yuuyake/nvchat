@@ -32,12 +32,9 @@ GRAY = "\033[38;5;244m" if IS_TTY else ""
 DARK_GRAY = "\033[38;5;238m" if IS_TTY else ""
 WHITE = "\033[38;5;255m" if IS_TTY else ""
 BG_CODE = "\033[48;5;235m" if IS_TTY else ""
+BG_SEL = "\033[48;5;22m" if IS_TTY else ""
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
-
-
-def rl_wrap(code: str) -> str:
-    return f"\001{code}\002" if code else ""
 
 
 def strip_ansi(text: str) -> str:
@@ -46,6 +43,10 @@ def strip_ansi(text: str) -> str:
 
 def visible_len(text: str) -> int:
     return len(strip_ansi(text))
+
+
+def full_term_width(default: int = 92) -> int:
+    return max(50, shutil.get_terminal_size((default, 24)).columns)
 
 
 def term_width(default: int = 92) -> int:
@@ -113,54 +114,39 @@ def _mini_spark_heatmap(daily: dict, days: int = 14) -> str:
     return "".join(cells)
 
 
-def print_banner(router_mode: str, tiers: dict[str, str], active_model: str, cwd: Path, yolo: bool, session_id: str, stats: dict) -> None:
+def print_banner(router_mode: str, tiers: dict[str, str], active_model: str, cwd: Path, perm_mode: str, effort: str, session_id: str, stats: dict) -> None:
+    """Claude Code-style minimal header with NVIDIA green pixel mascot."""
     branch = get_git_branch(cwd)
-    branch_txt = f" {GRAY}({NV_MINT}{branch}{GRAY}){RESET}" if branch else ""
-    perm_txt = f"{RED}YOLO (auto-approve){RESET}" if yolo else f"{NV_MINT}Interactive Guard{RESET}"
+    loc = short_cwd(cwd) + (f" ({branch})" if branch else "")
 
     if router_mode == "auto":
-        route_txt = (
-            f"{NV_LIME}⚡ AUTO{RESET}  "
-            f"{GRAY}fast:{RESET}{NV_MINT}{short_model(tiers['fast'])}{RESET} "
-            f"{GRAY}│ smart/vl:{RESET}{NV_GREEN}{short_model(tiers['smart'])}{RESET}"
-        )
+        route_label = f"Smart Router (⚡ {short_model(tiers['fast'])} · {short_model(tiers['smart'])})"
     elif router_mode in ("fast", "smart", "heavy", "vision"):
-        route_txt = f"{NV_LIME}{router_mode.upper()}{RESET} → {NV_GREEN}{short_model(tiers[router_mode])}{RESET}"
+        route_label = f"{router_mode.title()} Router ({short_model(tiers[router_mode])})"
     else:
-        route_txt = f"{NV_LIME}MANUAL{RESET} → {NV_GREEN}{short_model(active_model)}{RESET}"
+        route_label = f"Manual ({short_model(active_model)})"
+
+    # 3-row pixel mascot matching Claude Code CLI style in NVIDIA Green
+    print()
+    print(f" {NV_GREEN}▐▛███▜▌{RESET}   {BOLD}{WHITE}nvchat{RESET} {GRAY}v2.2.0{RESET}")
+    print(f" {NV_GREEN}▝▜█████▛▘{RESET}  {GRAY}{route_label} · build.nvidia.com{RESET}")
+    print(f"   {NV_EMERALD}▘▘ ▝▝{RESET}    {GRAY}{loc}{RESET}")
+    print()
 
     spark = _mini_spark_heatmap(stats.get("daily", {}), days=14)
     today_t = fmt_tokens(stats.get("today_tokens", 0))
     peak_d = fmt_tokens(stats.get("peak_day", ("—", 0))[1])
     streak = stats.get("streak", 0)
-
-    lines = [
-        f"{NV_GREEN}{BOLD}◆ NVIDIA NIM{RESET}  {WHITE}{BOLD}nvchat{RESET} {GRAY}· Desktop & Coding Agent for build.nvidia.com{RESET}",
-        f"{DARK_GRAY}{'─' * (term_width() - 6)}{RESET}",
-        f"  {GRAY}Router   {RESET}{route_txt}",
-        f"  {GRAY}Folder   {RESET}{WHITE}{short_cwd(cwd)}{RESET}{branch_txt}",
-        f"  {GRAY}Session  {RESET}{DIM}{session_id} (auto-saved){RESET}  {GRAY}│{RESET}  {GRAY}Safety {RESET}{perm_txt}",
-        f"  {GRAY}Tokens   {RESET}{spark}  {GRAY}today:{RESET}{NV_GREEN}{today_t}{RESET} {GRAY}│ peak/day:{RESET}{NV_LIME}{peak_d}{RESET} {GRAY}│ streak:{RESET}{WHITE}{streak}d{RESET}",
-        f"  {GRAY}Commands {RESET}{NV_MINT}/stats{RESET} {DIM}heatmap & peaks{RESET} · {NV_MINT}/sessions{RESET} · {NV_MINT}/resume{RESET} · {NV_MINT}/help{RESET}",
-    ]
-    draw_box(lines, border_color=NV_EMERALD)
-    print()
-
-
-def print_status_rule(router_mode: str, model: str, cwd: Path, tool_count: int, turns: int, session_tokens: int, today_tokens: int) -> None:
-    w = term_width()
-    branch = get_git_branch(cwd)
-    loc = short_cwd(cwd) + (f" ({branch})" if branch else "")
-    badge = f"⚡{router_mode}" if router_mode == "auto" else router_mode
-    left = f"{NV_FOREST}◆{RESET} {GRAY}{badge} · {NV_MINT}{short_model(model)}{GRAY} · {loc}{RESET}"
-    right = (
-        f"{GRAY}sess:{RESET}{NV_GREEN}{fmt_tokens(session_tokens)}{RESET} "
-        f"{GRAY}today:{RESET}{NV_LIME}{fmt_tokens(today_tokens)}{RESET} "
-        f"{GRAY}│ t:{turns} · fx:{tool_count}{RESET}"
+    print(
+        f" {GRAY}Tokens:{RESET} {spark} {GRAY}today {NV_GREEN}{today_t}{RESET} · "
+        f"{GRAY}peak/day {NV_LIME}{peak_d}{RESET} · {GRAY}streak {WHITE}{streak}d{RESET} "
+        f"{DARK_GRAY}(/stats for heatmap){RESET}"
     )
-    print(f"{DARK_GRAY}{'─' * w}{RESET}")
-    gap = max(2, w - visible_len(left) - visible_len(right))
-    print(f"{left}{' ' * gap}{right}")
+    print(
+        f" {DARK_GRAY}Session {session_id} · effort:{effort} · mode:{perm_mode} · "
+        f"type / for commands, @ for files & tiers{RESET}"
+    )
+    print()
 
 
 def print_stats_dashboard(stats: dict) -> None:
@@ -330,13 +316,9 @@ def format_tool_header(name: str, args: dict) -> str:
         preview = "resolution, cursor & windows"
     elif name == "mouse_control":
         act = args.get("action", "")
-        if "x" in args and "y" in args:
-            preview = f"{act} ({args['x']}, {args['y']})"
-        else:
-            preview = f"{act} {args.get('direction', '')}".strip()
+        preview = f"{act} ({args['x']}, {args['y']})" if ("x" in args and "y" in args) else f"{act} {args.get('direction', '')}".strip()
     elif name == "keyboard_control":
-        act = args.get("action", "")
-        preview = f"{act}: {args.get('text') or args.get('keys', '')}"
+        preview = f"{args.get('action', '')}: {args.get('text') or args.get('keys', '')}"
     elif name == "bash":
         preview = args.get("command", "").replace("\n", " ; ")
     elif name == "open_terminal":
@@ -406,7 +388,7 @@ def ask_permission(action_desc: str) -> str:
         return "no"
     prompt = (
         f"  {YELLOW}⚠ Allow?{RESET} {DIM}{action_desc}{RESET}\n"
-        f"  {NV_GREEN}{BOLD}[y]{RESET}es  {BOLD}[n]{RESET}o  {BOLD}[a]{RESET}lways this tool  {BOLD}[Y]{RESET}olo (approve all): "
+        f"  {NV_GREEN}{BOLD}[y]{RESET}es  {BOLD}[n]{RESET}o  {BOLD}[a]{RESET}lways this tool  {BOLD}[Y]{RESET}olo (auto mode): "
     )
     while True:
         try:
@@ -441,7 +423,7 @@ class StreamMarkdownPrinter:
 
     def feed(self, text: str) -> None:
         if not self._started:
-            sys.stdout.write(f"{NV_GREEN}◆{RESET} ")
+            sys.stdout.write(f"{NV_GREEN}●{RESET} ")
             self._started = True
         self._buf += text
         while "\n" in self._buf:
@@ -481,4 +463,3 @@ class StreamMarkdownPrinter:
             self._in_code = False
         if self._started:
             sys.stdout.flush()
-            
