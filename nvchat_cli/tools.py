@@ -24,6 +24,7 @@ READ_ONLY_TOOLS = {
     "web_search",
     "web_fetch",
     "screen_info",
+    "screen_analyze",
 }
 
 KEYSYM_ALIASES = {
@@ -48,13 +49,38 @@ KEYSYM_ALIASES = {
     "super": "Super_L",
     "cmd": "Super_L",
     "meta": "Super_L",
-    "ctrl": "Control_L",
-    "alt": "Alt_L",
-    "shift": "Shift_L",
 }
 
 
-def _normalize_hotkey(combo: str) -> str:
+def _get_pyautogui():
+    try:
+        import pyautogui
+        pyautogui.FAILSAFE = True
+        pyautogui.PAUSE = 0.03
+        return pyautogui
+    except Exception:
+        return None
+
+
+def _get_pynput():
+    try:
+        from pynput import keyboard as pynput_kb
+        from pynput import mouse as pynput_mouse
+        return pynput_mouse, pynput_kb
+    except Exception:
+        return None, None
+
+
+def _get_cv2():
+    try:
+        import cv2
+        import numpy as np
+        return cv2, np
+    except Exception:
+        return None, None
+
+
+def _normalize_hotkey_xdotool(combo: str) -> str:
     parts = [p.strip() for p in combo.split("+") if p.strip()]
     mapped = []
     for p in parts:
@@ -72,13 +98,54 @@ def _normalize_hotkey(combo: str) -> str:
     return "+".join(mapped)
 
 
+def _map_pynput_key(key_name: str, kb_mod):
+    low = key_name.strip().lower()
+    special = {
+        "enter": kb_mod.Key.enter,
+        "return": kb_mod.Key.enter,
+        "esc": kb_mod.Key.esc,
+        "escape": kb_mod.Key.esc,
+        "tab": kb_mod.Key.tab,
+        "space": kb_mod.Key.space,
+        "backspace": kb_mod.Key.backspace,
+        "delete": kb_mod.Key.delete,
+        "del": kb_mod.Key.delete,
+        "up": kb_mod.Key.up,
+        "down": kb_mod.Key.down,
+        "left": kb_mod.Key.left,
+        "right": kb_mod.Key.right,
+        "home": kb_mod.Key.home,
+        "end": kb_mod.Key.end,
+        "pageup": kb_mod.Key.page_up,
+        "pagedown": kb_mod.Key.page_down,
+        "ctrl": kb_mod.Key.ctrl,
+        "control": kb_mod.Key.ctrl,
+        "ctrl_l": kb_mod.Key.ctrl_l,
+        "alt": kb_mod.Key.alt,
+        "alt_l": kb_mod.Key.alt_l,
+        "shift": kb_mod.Key.shift,
+        "shift_l": kb_mod.Key.shift_l,
+        "super": kb_mod.Key.cmd,
+        "super_l": kb_mod.Key.cmd,
+        "win": kb_mod.Key.cmd,
+        "cmd": kb_mod.Key.cmd,
+        "capslock": kb_mod.Key.caps_lock,
+    }
+    if low in special:
+        return special[low]
+    for i in range(1, 13):
+        if low == f"f{i}":
+            return getattr(kb_mod.Key, f"f{i}")
+    if len(key_name) == 1:
+        return key_name
+    return getattr(kb_mod.Key, low, key_name)
+
+
 def _image_dimensions(path: Path) -> tuple[int, int]:
     data = path.read_bytes()
-    # PNG
     if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
         w, h = struct.unpack(">II", data[16:24])
         return w, h
-    # JPEG
     if data[:2] == b"\xff\xd8":
         i = 2
         while i + 9 < len(data):
@@ -179,7 +246,7 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "screen_info",
-            "description": "Get desktop resolution, current cursor (x, y) position, active window title, and list of open windows with geometries.",
+            "description": "Get desktop resolution, current cursor (x, y) position, active window title, open windows list, and active GUI control libraries (PyAutoGUI/pynput/OpenCV).",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -187,14 +254,17 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "screen_capture",
-            "description": "Take a screenshot of the user's Linux Mint desktop so you can visually see everything on screen, read UI elements, and determine exact (x, y) pixel coordinates.",
+            "description": "Capture the Linux Mint desktop screenshot. Supports optional OpenCV coordinate grid overlay and region cropping/zooming for pinpoint click accuracy.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "active_window_only": {
-                        "type": "boolean",
-                        "description": "Capture only the focused window instead of the full desktop (default false).",
-                    }
+                    "active_window_only": {"type": "boolean", "description": "Capture only focused window (default false)."},
+                    "grid": {"type": "boolean", "description": "Overlay subtle labeled 200px coordinate grid via OpenCV (default false)."},
+                    "region": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": "Optional [x, y, width, height] region to crop & inspect closely.",
+                    },
                 },
             },
         },
@@ -202,20 +272,39 @@ TOOL_DEFINITIONS = [
     {
         "type": "function",
         "function": {
+            "name": "screen_analyze",
+            "description": "Use OpenCV on the desktop screen to detect UI element bounding boxes/centers ('detect_ui'), find a template image ('find_template'), or detect changed screen regions since last capture ('diff').",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["detect_ui", "find_template", "diff"]},
+                    "template_path": {"type": "string", "description": "Path to template image (for find_template)."},
+                    "threshold": {"type": "number", "description": "Match confidence 0.0-1.0 (default 0.8)."},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "mouse_control",
-            "description": "Move the mouse cursor, click, double-click, right-click, drag, or scroll at desktop (x, y) pixel coordinates.",
+            "description": "Control the mouse cursor smoothly using PyAutoGUI + pynput (move, move_rel, click, double_click, right_click, middle_click, mouse_down, mouse_up, drag, scroll).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["move", "click", "double_click", "right_click", "middle_click", "drag", "scroll"],
+                        "enum": ["move", "move_rel", "click", "double_click", "right_click", "middle_click", "mouse_down", "mouse_up", "drag", "scroll"],
                     },
                     "x": {"type": "integer", "description": "Target X pixel coordinate."},
                     "y": {"type": "integer", "description": "Target Y pixel coordinate."},
+                    "dx": {"type": "integer", "description": "Relative X offset (for move_rel)."},
+                    "dy": {"type": "integer", "description": "Relative Y offset (for move_rel)."},
                     "to_x": {"type": "integer", "description": "Destination X coordinate (for drag)."},
                     "to_y": {"type": "integer", "description": "Destination Y coordinate (for drag)."},
-                    "direction": {"type": "string", "enum": ["up", "down", "left", "right"], "description": "Scroll direction."},
+                    "duration": {"type": "number", "description": "Smooth glide duration in seconds (default 0.2)."},
+                    "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
                     "amount": {"type": "integer", "description": "Scroll ticks (default 4)."},
                 },
                 "required": ["action"],
@@ -226,14 +315,15 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "keyboard_control",
-            "description": "Type text or press keys/hotkeys (e.g. 'Return', 'ctrl+l', 'ctrl+c', 'alt+Tab', 'Super_L') on the desktop.",
+            "description": "Control keyboard via pynput + PyAutoGUI: type UTF-8 text reliably, press hotkeys ('ctrl+c', 'alt+Tab', 'Super_L'), or hold/release keys.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["type", "key"]},
-                    "text": {"type": "string", "description": "Text string to type (when action='type')."},
-                    "keys": {"type": "string", "description": "Key or hotkey combo like 'Return', 'ctrl+c', 'alt+Tab' (when action='key')."},
-                    "delay_ms": {"type": "integer", "description": "Delay between keystrokes in ms (default 12)."},
+                    "action": {"type": "string", "enum": ["type", "key", "key_down", "key_up", "hold"]},
+                    "text": {"type": "string", "description": "Text string to type (action='type')."},
+                    "keys": {"type": "string", "description": "Key or hotkey combo like 'Return', 'ctrl+c', 'alt+Tab'."},
+                    "delay_ms": {"type": "integer", "description": "Delay between characters in ms (default 12)."},
+                    "duration": {"type": "number", "description": "Seconds to hold key (for action='hold', default 0.5)."},
                 },
                 "required": ["action"],
             },
@@ -247,8 +337,8 @@ TOOL_DEFINITIONS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "command": {"type": "string", "description": "Shell command to execute."},
-                    "timeout": {"type": "integer", "description": "Timeout in seconds (default 60)."},
+                    "command": {"type": "string"},
+                    "timeout": {"type": "integer"},
                 },
                 "required": ["command"],
             },
@@ -262,10 +352,10 @@ TOOL_DEFINITIONS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "command": {"type": "string", "description": "Optional command to run inside the new terminal window."},
-                    "cwd": {"type": "string", "description": "Optional working directory."},
-                    "keep_open": {"type": "boolean", "description": "Keep terminal open after command finishes (default true)."},
-                    "title": {"type": "string", "description": "Optional window title."},
+                    "command": {"type": "string"},
+                    "cwd": {"type": "string"},
+                    "keep_open": {"type": "boolean"},
+                    "title": {"type": "string"},
                 },
             },
         },
@@ -279,9 +369,9 @@ TOOL_DEFINITIONS = [
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["start", "send", "read", "list", "kill"]},
-                    "session_id": {"type": "string", "description": "Short session name."},
-                    "command": {"type": "string", "description": "Command to run or send."},
-                    "lines": {"type": "integer", "description": "Lines to read (default 80)."},
+                    "session_id": {"type": "string"},
+                    "command": {"type": "string"},
+                    "lines": {"type": "integer"},
                 },
                 "required": ["action"],
             },
@@ -413,6 +503,8 @@ class ToolExecutor:
         self.cwd = cwd
         self._bg_procs: dict[str, dict] = {}
         self.pending_image: dict | None = None
+        self.prev_screen_path: Path | None = None
+        self.last_screen_path: Path | None = None
         SESSION_DIR.mkdir(parents=True, exist_ok=True)
         SCREENS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -432,15 +524,31 @@ class ToolExecutor:
 
     def _desktop_metrics(self) -> dict:
         info = {"resolution": "unknown", "cursor": "unknown", "active_window": "unknown", "windows": ""}
+        pag = _get_pyautogui()
+        pynput_mouse, _ = _get_pynput()
+        if pag:
+            try:
+                sz = pag.size()
+                info["resolution"] = f"{sz.width}x{sz.height}"
+            except Exception:
+                pass
+        if pynput_mouse:
+            try:
+                pos = pynput_mouse.Controller().position
+                info["cursor"] = f"x:{int(pos[0])} y:{int(pos[1])}"
+            except Exception:
+                pass
+
         if shutil.which("xdotool"):
-            g = subprocess.run(["xdotool", "getdisplaygeometry"], capture_output=True, text=True)
-            if g.returncode == 0:
-                parts = g.stdout.strip().split()
-                if len(parts) == 2:
-                    info["resolution"] = f"{parts[0]}x{parts[1]}"
-            m = subprocess.run(["xdotool", "getmouselocation"], capture_output=True, text=True)
-            if m.returncode == 0:
-                info["cursor"] = m.stdout.strip()
+            if info["resolution"] == "unknown":
+                g = subprocess.run(["xdotool", "getdisplaygeometry"], capture_output=True, text=True)
+                if g.returncode == 0 and len(g.stdout.strip().split()) == 2:
+                    p = g.stdout.strip().split()
+                    info["resolution"] = f"{p[0]}x{p[1]}"
+            if info["cursor"] == "unknown":
+                m = subprocess.run(["xdotool", "getmouselocation"], capture_output=True, text=True)
+                if m.returncode == 0:
+                    info["cursor"] = m.stdout.strip()
             w = subprocess.run(["xdotool", "getactivewindow", "getwindowname"], capture_output=True, text=True)
             if w.returncode == 0:
                 info["active_window"] = w.stdout.strip()
@@ -450,14 +558,66 @@ class ToolExecutor:
                 info["windows"] = wl.stdout.strip()
         return info
 
+    def _capture_raw_screen(self, active_only: bool = False) -> Path | None:
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        jpg_path = SCREENS_DIR / f"screen_{ts}.jpg"
+        png_path = SCREENS_DIR / f"screen_{ts}.png"
+
+        if not active_only:
+            pag = _get_pyautogui()
+            if pag:
+                try:
+                    img = pag.screenshot()
+                    img.convert("RGB").save(jpg_path, "JPEG", quality=85)
+                    return jpg_path
+                except Exception:
+                    pass
+
+        session_type = os.environ.get("XDG_SESSION_TYPE", "").lower()
+        if session_type == "wayland" and shutil.which("grim"):
+            res = subprocess.run(["grim", str(png_path)], capture_output=True, text=True)
+            if res.returncode == 0 and png_path.exists():
+                return png_path
+
+        if shutil.which("scrot"):
+            cmd = ["scrot", "-o", "-q", "85"] + (["-u"] if active_only else []) + [str(jpg_path)]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode == 0 and jpg_path.exists():
+                return jpg_path
+
+        if shutil.which("import"):
+            target = "root"
+            if active_only and shutil.which("xdotool"):
+                wid = subprocess.run(["xdotool", "getactivewindow"], capture_output=True, text=True)
+                if wid.returncode == 0 and wid.stdout.strip():
+                    target = wid.stdout.strip()
+            res = subprocess.run(["import", "-window", target, "-quality", "85", str(jpg_path)], capture_output=True, text=True)
+            if res.returncode == 0 and jpg_path.exists():
+                return jpg_path
+
+        if shutil.which("gnome-screenshot"):
+            cmd = ["gnome-screenshot", "-f", str(png_path)] + (["-w"] if active_only else [])
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode == 0 and png_path.exists():
+                return png_path
+        return None
+
     def _tool_screen_info(self, _args: dict) -> tuple[bool, str, str]:
-        if not shutil.which("xdotool") and not shutil.which("wmctrl"):
-            return False, "Missing xdotool/wmctrl", "Install desktop tools: sudo apt install -y xdotool wmctrl scrot"
         m = self._desktop_metrics()
+        pag = _get_pyautogui() is not None
+        pm, _ = _get_pynput()
+        cv2, _ = _get_cv2()
+        backends = [
+            f"PyAutoGUI={'yes' if pag else 'no'}",
+            f"pynput={'yes' if pm else 'no'}",
+            f"OpenCV={'yes' if cv2 else 'no'}",
+            f"xdotool={'yes' if shutil.which('xdotool') else 'no'}",
+        ]
         out = (
             f"Resolution: {m['resolution']}\n"
             f"Cursor: {m['cursor']}\n"
             f"Active Window: {m['active_window']}\n"
+            f"Backends: {', '.join(backends)}\n"
         )
         if m["windows"]:
             out += f"\nOpen Windows (id desktop x y w h host title):\n{m['windows']}"
@@ -465,87 +625,223 @@ class ToolExecutor:
 
     def _tool_screen_capture(self, args: dict) -> tuple[bool, str, str]:
         active_only = bool(args.get("active_window_only", False))
-        ts = time.strftime("%Y%m%d_%H%M%S")
-        jpg_path = SCREENS_DIR / f"screen_{ts}.jpg"
-        png_path = SCREENS_DIR / f"screen_{ts}.png"
-        out_path: Path | None = None
+        grid = bool(args.get("grid", False))
+        region = args.get("region")
 
-        session_type = os.environ.get("XDG_SESSION_TYPE", "").lower()
+        raw_path = self._capture_raw_screen(active_only=active_only)
+        if raw_path is None:
+            return False, "No screenshot tool found", "Run bash install.sh (or sudo apt install -y scrot xdotool)."
 
-        if session_type == "wayland" and shutil.which("grim"):
-            res = subprocess.run(["grim", str(png_path)], capture_output=True, text=True)
-            if res.returncode == 0 and png_path.exists():
-                out_path = png_path
+        # Keep clean raw capture history for OpenCV diffing
+        if self.last_screen_path and self.last_screen_path.exists():
+            self.prev_screen_path = self.last_screen_path
+        self.last_screen_path = raw_path
 
-        if out_path is None and shutil.which("scrot"):
-            cmd = ["scrot", "-o", "-q", "82"]
-            if active_only:
-                cmd.append("-u")
-            cmd.append(str(jpg_path))
-            res = subprocess.run(cmd, capture_output=True, text=True)
-            if res.returncode == 0 and jpg_path.exists():
-                out_path = jpg_path
+        send_path = raw_path
+        cv2, _np = _get_cv2()
+        offset_note = ""
 
-        if out_path is None and shutil.which("import"):
-            target = "root"
-            if active_only and shutil.which("xdotool"):
-                wid = subprocess.run(["xdotool", "getactivewindow"], capture_output=True, text=True)
-                if wid.returncode == 0 and wid.stdout.strip():
-                    target = wid.stdout.strip()
-            res = subprocess.run(["import", "-window", target, "-quality", "82", str(jpg_path)], capture_output=True, text=True)
-            if res.returncode == 0 and jpg_path.exists():
-                out_path = jpg_path
+        if cv2 is not None and (region or grid):
+            img = cv2.imread(str(raw_path))
+            if img is not None:
+                ih, iw = img.shape[:2]
+                ox, oy = 0, 0
+                if isinstance(region, list) and len(region) == 4:
+                    rx, ry, rw, rh = [int(v) for v in region]
+                    x1, y1 = max(0, rx), max(0, ry)
+                    x2, y2 = min(iw, x1 + max(10, rw)), min(ih, y1 + max(10, rh))
+                    if x2 > x1 and y2 > y1:
+                        img = img[y1:y2, x1:x2]
+                        ox, oy = x1, y1
+                        offset_note = f" (cropped origin x={ox}, y={oy})"
+                if grid:
+                    gh, gw = img.shape[:2]
+                    step = 200 if gw >= 800 else 100
+                    for gx in range(step, gw, step):
+                        cv2.line(img, (gx, 0), (gx, gh), (0, 210, 90), 1)
+                        cv2.putText(img, str(ox + gx), (gx + 3, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 120), 1)
+                    for gy in range(step, gh, step):
+                        cv2.line(img, (0, gy), (gw, gy), (0, 210, 90), 1)
+                        cv2.putText(img, str(oy + gy), (6, gy - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 120), 1)
+                send_path = raw_path.with_name(raw_path.stem + "_annot.jpg")
+                cv2.imwrite(str(send_path), img, [int(cv2.IMWRITE_JPEG_QUALITY), 86])
 
-        if out_path is None and shutil.which("gnome-screenshot"):
-            cmd = ["gnome-screenshot", "-f", str(png_path)]
-            if active_only:
-                cmd.append("-w")
-            res = subprocess.run(cmd, capture_output=True, text=True)
-            if res.returncode == 0 and png_path.exists():
-                out_path = png_path
-
-        if out_path is None:
-            return (
-                False,
-                "No screenshot tool found",
-                "Could not capture desktop. Install scrot & xdotool: sudo apt install -y scrot xdotool wmctrl",
-            )
-
-        w, h = _image_dimensions(out_path)
-        mime = "image/jpeg" if out_path.suffix == ".jpg" else "image/png"
-        b64 = base64.b64encode(out_path.read_bytes()).decode("ascii")
+        w, h = _image_dimensions(send_path)
+        mime = "image/jpeg" if send_path.suffix == ".jpg" else "image/png"
+        b64 = base64.b64encode(send_path.read_bytes()).decode("ascii")
         self.pending_image = {
             "url": f"data:{mime};base64,{b64}",
-            "path": str(out_path),
+            "path": str(send_path),
             "width": w,
             "height": h,
         }
         metrics = self._desktop_metrics()
         dim_str = f"{w}x{h}" if w and h else metrics["resolution"]
-        summary = f"Captured {dim_str} ({out_path.stat().st_size // 1024} KB)"
+        summary = f"Captured {dim_str}{offset_note} ({send_path.stat().st_size // 1024} KB)"
         detail = (
-            f"Captured desktop screenshot to {out_path} ({dim_str}).\n"
-            f"Screen resolution: {metrics['resolution']}\n"
+            f"Captured desktop screenshot to {send_path} ({dim_str}){offset_note}.\n"
+            f"Full screen resolution: {metrics['resolution']}\n"
             f"Cursor: {metrics['cursor']}\n"
             f"Active window: {metrics['active_window']}"
         )
         return True, summary, detail
 
-    def _tool_mouse_control(self, args: dict) -> tuple[bool, str, str]:
-        if not shutil.which("xdotool"):
-            return False, "xdotool not installed", "Run: sudo apt install -y xdotool"
+    def _tool_screen_analyze(self, args: dict) -> tuple[bool, str, str]:
+        cv2, np = _get_cv2()
+        if cv2 is None:
+            return False, "OpenCV not installed", "Run 'bash ~/nvchat/install.sh' to install opencv-python-headless."
 
+        action = args["action"]
+        cur_path = self._capture_raw_screen(active_only=False)
+        if cur_path is None:
+            return False, "Screenshot failed", "Could not capture screen."
+        cur_img = cv2.imread(str(cur_path))
+        if cur_img is None:
+            return False, "Read failed", "OpenCV could not read screenshot."
+
+        if action == "find_template":
+            t_raw = args.get("template_path", "")
+            tp = self._resolve(t_raw)
+            if not tp.is_file():
+                return False, f"Template missing: {tp}", f"Template file not found: {tp}"
+            tmpl = cv2.imread(str(tp))
+            if tmpl is None:
+                return False, "Invalid template", "OpenCV could not decode template image."
+            res = cv2.matchTemplate(cur_img, tmpl, cv2.TM_CCOEFF_NORMED)
+            _min_v, max_v, _min_loc, max_loc = cv2.minMaxLoc(res)
+            th, tw = tmpl.shape[:2]
+            cx, cy = max_loc[0] + tw // 2, max_loc[1] + th // 2
+            thresh = float(args.get("threshold", 0.8))
+            found = max_v >= thresh
+            return (
+                found,
+                f"match={max_v:.3f} @ ({cx},{cy})",
+                f"Template match confidence={max_v:.3f} (threshold={thresh}). Bounding box=({max_loc[0]}, {max_loc[1]}, {tw}, {th}), center=({cx}, {cy}).",
+            )
+
+        if action == "diff":
+            if not self.last_screen_path or not self.last_screen_path.exists():
+                self.last_screen_path = cur_path
+                return True, "Baseline saved", "Saved initial screen baseline. Call diff again after an action."
+            prev_img = cv2.imread(str(self.last_screen_path))
+            self.prev_screen_path = self.last_screen_path
+            self.last_screen_path = cur_path
+            if prev_img is None or prev_img.shape != cur_img.shape:
+                return False, "Resolution mismatch", "Previous screenshot cannot be diffed."
+            diff = cv2.absdiff(prev_img, cur_img)
+            gray = cv2.cvtColor(diff, cv2.COLOR_BGR2GRAY)
+            _, thresh_img = cv2.threshold(gray, 25, 255, cv2.THRESH_BINARY)
+            contours, _ = cv2.findContours(thresh_img, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            boxes = []
+            for c in contours:
+                x, y, w, h = cv2.boundingRect(c)
+                if w * h >= 150:
+                    boxes.append((w * h, x, y, w, h, x + w // 2, y + h // 2))
+            boxes.sort(reverse=True)
+            if not boxes:
+                return True, "No visual changes", "No significant screen changes detected."
+            lines = [f"- changed region x={x} y={y} w={w} h={h} center=({cx},{cy})" for _, x, y, w, h, cx, cy in boxes[:15]]
+            return True, f"{len(boxes)} changed regions", "\n".join(lines)
+
+        if action == "detect_ui":
+            self.last_screen_path = cur_path
+            gray = cv2.cvtColor(cur_img, cv2.COLOR_BGR2GRAY)
+            edges = cv2.Canny(gray, 50, 150)
+            kernel = np.ones((3, 3), np.uint8)
+            dilated = cv2.dilate(edges, kernel, iterations=1)
+            contours, _ = cv2.findContours(dilated, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            candidates = []
+            for c in contours:
+                x, y, w, h = cv2.boundingRect(c)
+                if 20 <= w <= 900 and 16 <= h <= 300:
+                    candidates.append((y, x, w, h, x + w // 2, y + h // 2))
+            candidates.sort()
+            lines = [f"- box x={x} y={y} w={w} h={h} -> center=({cx}, {cy})" for y, x, w, h, cx, cy in candidates[:40]]
+            return True, f"Detected {len(candidates)} UI boxes", "\n".join(lines) or "No UI boxes detected."
+
+        return False, f"Unknown action: {action}", "Invalid screen_analyze action."
+
+    def _tool_mouse_control(self, args: dict) -> tuple[bool, str, str]:
         action = args["action"]
         x = args.get("x")
         y = args.get("y")
+        duration = max(0.0, min(float(args.get("duration", 0.2)), 2.0))
+
+        pag = _get_pyautogui()
+        pynput_mouse, _ = _get_pynput()
+
+        if pag is not None:
+            if action == "move":
+                if x is None or y is None:
+                    return False, "Missing x,y", "move requires x and y."
+                pag.moveTo(int(x), int(y), duration=duration)
+            elif action == "move_rel":
+                dx, dy = int(args.get("dx", 0)), int(args.get("dy", 0))
+                pag.moveRel(dx, dy, duration=duration)
+            elif action in ("click", "double_click", "right_click", "middle_click"):
+                if x is not None and y is not None:
+                    pag.moveTo(int(x), int(y), duration=duration)
+                if action == "click":
+                    pag.click()
+                elif action == "double_click":
+                    pag.doubleClick(interval=0.08)
+                elif action == "right_click":
+                    pag.rightClick()
+                elif action == "middle_click":
+                    pag.middleClick()
+            elif action in ("mouse_down", "mouse_up"):
+                if x is not None and y is not None:
+                    pag.moveTo(int(x), int(y), duration=duration)
+                if pynput_mouse:
+                    ctrl = pynput_mouse.Controller()
+                    if action == "mouse_down":
+                        ctrl.press(pynput_mouse.Button.left)
+                    else:
+                        ctrl.release(pynput_mouse.Button.left)
+                else:
+                    pag.mouseDown() if action == "mouse_down" else pag.mouseUp()
+            elif action == "drag":
+                to_x, to_y = args.get("to_x"), args.get("to_y")
+                if x is None or y is None or to_x is None or to_y is None:
+                    return False, "Missing drag coords", "drag requires x, y, to_x, to_y."
+                pag.moveTo(int(x), int(y), duration=min(0.15, duration))
+                pag.dragTo(int(to_x), int(to_y), duration=max(0.25, duration), button="left")
+            elif action == "scroll":
+                if x is not None and y is not None:
+                    pag.moveTo(int(x), int(y), duration=duration)
+                direction = (args.get("direction") or "down").lower()
+                amount = max(1, min(int(args.get("amount", 4)), 40))
+                if pynput_mouse:
+                    ctrl = pynput_mouse.Controller()
+                    if direction == "up":
+                        ctrl.scroll(0, amount)
+                    elif direction == "down":
+                        ctrl.scroll(0, -amount)
+                    elif direction == "left":
+                        ctrl.scroll(-amount, 0)
+                    elif direction == "right":
+                        ctrl.scroll(amount, 0)
+                else:
+                    pag.scroll(amount if direction == "up" else -amount)
+            else:
+                return False, f"Unknown mouse action: {action}", "Invalid mouse action."
+
+            time.sleep(0.15)
+            pos = pag.position()
+            return True, f"{action} @ ({pos.x},{pos.y})", f"Executed {action} via PyAutoGUI/pynput. Cursor now at ({pos.x}, {pos.y})."
+
+        # Fallback to xdotool if PyAutoGUI isn't available
+        if not shutil.which("xdotool"):
+            return False, "Missing PyAutoGUI & xdotool", "Run 'bash ~/nvchat/install.sh' to install PyAutoGUI + xdotool."
 
         cmd = ["xdotool"]
         if x is not None and y is not None:
             cmd += ["mousemove", "--sync", str(int(x)), str(int(y))]
-
         if action == "move":
             if x is None or y is None:
-                return False, "Missing x,y", "move requires x and y coordinates."
+                return False, "Missing x,y", "move requires x and y."
+        elif action == "move_rel":
+            cmd = ["xdotool", "mousemove_relative", "--", str(int(args.get("dx", 0))), str(int(args.get("dy", 0)))]
         elif action == "click":
             cmd += ["click", "1"]
         elif action == "double_click":
@@ -554,71 +850,104 @@ class ToolExecutor:
             cmd += ["click", "3"]
         elif action == "middle_click":
             cmd += ["click", "2"]
+        elif action == "mouse_down":
+            cmd += ["mousedown", "1"]
+        elif action == "mouse_up":
+            cmd += ["mouseup", "1"]
         elif action == "drag":
-            to_x = args.get("to_x")
-            to_y = args.get("to_y")
-            if x is None or y is None or to_x is None or to_y is None:
-                return False, "Missing drag coords", "drag requires x, y, to_x, to_y."
-            cmd = [
-                "xdotool",
-                "mousemove", "--sync", str(int(x)), str(int(y)),
-                "mousedown", "1",
-                "sleep", "0.1",
-                "mousemove", "--sync", str(int(to_x)), str(int(to_y)),
-                "mouseup", "1",
-            ]
+            to_x, to_y = args.get("to_x"), args.get("to_y")
+            cmd = ["xdotool", "mousemove", "--sync", str(int(x)), str(int(y)), "mousedown", "1", "sleep", "0.1", "mousemove", "--sync", str(int(to_x)), str(int(to_y)), "mouseup", "1"]
         elif action == "scroll":
             direction = (args.get("direction") or "down").lower()
             amount = max(1, min(int(args.get("amount", 4)), 30))
-            btn_map = {"up": "4", "down": "5", "left": "6", "right": "7"}
-            btn = btn_map.get(direction, "5")
+            btn = {"up": "4", "down": "5", "left": "6", "right": "7"}.get(direction, "5")
             cmd += ["click", "--repeat", str(amount), "--delay", "30", btn]
         else:
-            return False, f"Unknown mouse action: {action}", "Invalid action."
+            return False, f"Unknown mouse action: {action}", "Invalid mouse action."
 
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
         if res.returncode != 0:
-            return False, "xdotool failed", res.stderr.strip() or "Failed to run xdotool."
-        time.sleep(0.2)
+            return False, "xdotool failed", res.stderr.strip()
+        time.sleep(0.15)
         loc = subprocess.run(["xdotool", "getmouselocation"], capture_output=True, text=True).stdout.strip()
-        return True, f"{action} @ ({x},{y})" if x is not None else action, f"Executed {action}. Current {loc}"
+        return True, f"{action} (xdotool)", f"Executed {action}. {loc}"
 
     def _tool_keyboard_control(self, args: dict) -> tuple[bool, str, str]:
-        if not shutil.which("xdotool"):
-            return False, "xdotool not installed", "Run: sudo apt install -y xdotool"
-
         action = args["action"]
+        _, pynput_kb = _get_pynput()
+        pag = _get_pyautogui()
+
         if action == "type":
             text = args.get("text", "")
-            delay_ms = max(1, min(int(args.get("delay_ms", 12)), 200))
-            res = subprocess.run(
-                ["xdotool", "type", "--clearmodifiers", "--delay", str(delay_ms), "--", text],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            if res.returncode != 0:
-                return False, "Typing failed", res.stderr.strip()
-            time.sleep(0.15)
-            return True, f"Typed {len(text)} chars", f"Typed text ({len(text)} characters)."
+            delay_s = max(0.001, min(int(args.get("delay_ms", 12)), 200) / 1000.0)
+            if pynput_kb is not None:
+                ctrl = pynput_kb.Controller()
+                for ch in text:
+                    if ch == "\n":
+                        ctrl.press(pynput_kb.Key.enter)
+                        ctrl.release(pynput_kb.Key.enter)
+                    elif ch == "\t":
+                        ctrl.press(pynput_kb.Key.tab)
+                        ctrl.release(pynput_kb.Key.tab)
+                    else:
+                        ctrl.type(ch)
+                    time.sleep(delay_s)
+                return True, f"Typed {len(text)} chars (pynput)", f"Typed {len(text)} characters via pynput."
+            if pag is not None:
+                pag.write(text, interval=delay_s)
+                return True, f"Typed {len(text)} chars (PyAutoGUI)", f"Typed {len(text)} characters via PyAutoGUI."
+            if shutil.which("xdotool"):
+                res = subprocess.run(["xdotool", "type", "--clearmodifiers", "--delay", str(int(delay_s * 1000)), "--", text], capture_output=True, text=True, timeout=30)
+                if res.returncode != 0:
+                    return False, "Typing failed", res.stderr.strip()
+                return True, f"Typed {len(text)} chars (xdotool)", f"Typed {len(text)} characters."
+            return False, "No keyboard backend", "Run 'bash ~/nvchat/install.sh' to install pynput + PyAutoGUI."
+
+        raw_keys = args.get("keys", "").strip()
+        if not raw_keys:
+            return False, "Missing keys", "Provide 'keys' string."
+
+        if action in ("key_down", "key_up", "hold") and pynput_kb is not None:
+            ctrl = pynput_kb.Controller()
+            k_obj = _map_pynput_key(raw_keys, pynput_kb)
+            if action == "key_down":
+                ctrl.press(k_obj)
+                return True, f"Held down {raw_keys}", f"Pressed and held {raw_keys}."
+            if action == "key_up":
+                ctrl.release(k_obj)
+                return True, f"Released {raw_keys}", f"Released {raw_keys}."
+            dur = max(0.05, min(float(args.get("duration", 0.5)), 5.0))
+            ctrl.press(k_obj)
+            time.sleep(dur)
+            ctrl.release(k_obj)
+            return True, f"Held {raw_keys} ({dur:.2f}s)", f"Held {raw_keys} for {dur:.2f}s."
 
         if action == "key":
-            raw_keys = args.get("keys", "").strip()
-            if not raw_keys:
-                return False, "Missing keys", "Provide 'keys' string."
-            norm = _normalize_hotkey(raw_keys)
-            res = subprocess.run(
-                ["xdotool", "key", "--clearmodifiers", norm],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if res.returncode != 0:
-                return False, f"Key '{norm}' failed", res.stderr.strip()
-            time.sleep(0.2)
-            return True, f"Pressed {norm}", f"Pressed key combination: {norm}"
+            parts = [p.strip() for p in raw_keys.split("+") if p.strip()]
+            if pynput_kb is not None and len(parts) > 1:
+                ctrl = pynput_kb.Controller()
+                mapped = [_map_pynput_key(p, pynput_kb) for p in parts]
+                for mk in mapped[:-1]:
+                    ctrl.press(mk)
+                ctrl.press(mapped[-1])
+                ctrl.release(mapped[-1])
+                for mk in reversed(mapped[:-1]):
+                    ctrl.release(mk)
+                time.sleep(0.15)
+                return True, f"Hotkey {raw_keys} (pynput)", f"Pressed hotkey {raw_keys}."
+            if pag is not None:
+                pag_keys = [p.lower().replace("return", "enter").replace("super_l", "win").replace("super", "win") for p in parts]
+                pag.hotkey(*pag_keys)
+                time.sleep(0.15)
+                return True, f"Pressed {raw_keys} (PyAutoGUI)", f"Pressed {raw_keys}."
+            if shutil.which("xdotool"):
+                norm = _normalize_hotkey_xdotool(raw_keys)
+                res = subprocess.run(["xdotool", "key", "--clearmodifiers", norm], capture_output=True, text=True, timeout=10)
+                if res.returncode != 0:
+                    return False, f"Key '{norm}' failed", res.stderr.strip()
+                return True, f"Pressed {norm} (xdotool)", f"Pressed {norm}."
 
-        return False, f"Unknown keyboard action: {action}", "Invalid action."
+        return False, f"Unsupported keyboard action: {action}", "Install pynput + PyAutoGUI via install.sh."
 
     def _tool_bash(self, args: dict) -> tuple[bool, str, str]:
         cmd = args["command"]
@@ -862,3 +1191,4 @@ class ToolExecutor:
             if len(hits) >= 80:
                 break
         return True, f"{len(hits)} matches", "\n".join(hits) or "(no matches)"
+        
