@@ -36,6 +36,49 @@ BG_SEL = "\033[48;5;22m" if IS_TTY else ""
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
+NVIDIA_ASCII_LOGO = [
+    r"                            `/............................................\`",
+    r"                            ``++++++++++++++++++++++++++++++++++++++++++++``",
+    r"                      ....../\...........+++++++++++++++++++++++++++++++++``",
+    r"                 ....//.....\/. ........\\...+++++++++++++++++++++++++++++``",
+    r"             ...//...+....../\/.\....... ...\\...+++++++++++++++++++++++++``",
+    r"          ..//..++..//......\/.+.......\\..  ...\\..++++++++++++++++++++++``",
+    r"       ..//..+..//...  ...../\.........+..\\..   ..\\.++++++++++++++++++++``",
+    r"     .//..++.//..  ...//....\/........\\..+..\\.    .\\.++++++++++++++++++``",
+    r"  ..//.+++.//.  ..//..++..../\....     ..\\.++.\\.    .\\.++++++++++++++++``",
+    r"  `..++++`/.   `/..++.//....\/...\\.     /  ++++\`        ++++++++++++++++``",
+    r"  \\+++++`\    ``++++`/     ``++++.\\  .//..+++.//    .//.++++++++++++++++``",
+    r"   \\+++++\\   `\++++\\     ``++++++\\//.++++.//.   .//.++++..++++++++++++``",
+    r"    \\.++++\\   \\.+++\\.   ``+++++++..+++..//.  ..//.++++.//\\..+++++++++``",
+    r"     .\\++++\\.  .\\.++.\\. ``+++++++++..//.. ..//..+++..//.  ..\\...+++++``",
+    r"       \\.+++.\\.  .\\.++.\\/\........//.. ..//..++++.//..       ..  +++++``",
+    r"        .\\.+++.\\.  .\\..++\/........ ...//..+++...//.         ..//.+++++``",
+    r"          .\\.+++.\\.. ...\\/\.......//....++...//...      ....//..+++++++``",
+    r"            .\\..++..\\...  \/........+.....//...     ....//....++++++++++``",
+    r"              ..\\...+....\\/\........//.....   .....//....+++++++++++++++``",
+    r"                 ...\\....++\/........ ........//.....++++++++++++++++++++``",
+    r"                     .....\\/\.......//.........++++++++++++++++++++++++++``",
+    r"                           .\/........++++++++++++++++++++++++++++++++++++``",
+    r"                            `\............................................/`",
+]
+
+
+def _color_nv_logo_line(line: str) -> str:
+    if not IS_TTY:
+        return line
+    out: list[str] = []
+    for ch in line:
+        if ch == "+":
+            out.append(f"{NV_GREEN}+")
+        elif ch in ("/", "\\", "`"):
+            out.append(f"{WHITE}{ch}")
+        elif ch == ".":
+            out.append(f"{NV_MINT}.")
+        else:
+            out.append(ch)
+    out.append(RESET)
+    return "".join(out)
+
 
 def strip_ansi(text: str) -> str:
     return ANSI_RE.sub("", text)
@@ -119,7 +162,6 @@ def _mini_spark_heatmap(daily: dict, days: int = 14) -> str:
 
 
 def print_banner(router_mode: str, tiers: dict[str, str], active_model: str, cwd: Path, perm_mode: str, effort: str, session_id: str, stats: dict) -> None:
-    """NVIDIA-themed minimal header with NVIDIA Eye ASCII/block logo."""
     branch = get_git_branch(cwd)
     loc = short_cwd(cwd) + (f" ({branch})" if branch else "")
 
@@ -135,23 +177,36 @@ def print_banner(router_mode: str, tiers: dict[str, str], active_model: str, cwd
     peak_d = fmt_tokens(stats.get("peak_day", ("—", 0))[1])
     streak = stats.get("streak", 0)
 
-    # NVIDIA spiral eye logo in NVIDIA green + bright white/lime inner coil
-    print()
-    print(f"  {NV_GREEN}▄██████▄{RESET}    {BOLD}{WHITE}nvchat{RESET} {NV_MINT}v2.2.0{RESET} {GRAY}· NVIDIA NIM{RESET}")
-    print(f" {NV_GREEN}█▀ {WHITE}▄██▄{NV_GREEN} ▀█{RESET}   {GRAY}{route_label}{RESET}")
-    print(f" {NV_GREEN}█  {WHITE}▀██▄█▀{RESET}    {GRAY}{loc}{RESET}")
-    print(f"  {NV_EMERALD}▀▀████▀{RESET}     {DARK_GRAY}build.nvidia.com · session {session_id}{RESET}")
-    print()
+    info_lines = [
+        f"{BOLD}{WHITE}nvchat{RESET} {NV_MINT}v2.2.0{RESET} {GRAY}· NVIDIA NIM{RESET}",
+        f"{GRAY}{route_label}{RESET}",
+        f"{GRAY}{loc}{RESET}",
+        f"{DARK_GRAY}build.nvidia.com · session {session_id}{RESET}",
+        "",
+        f"{GRAY}Tokens:{RESET} {spark} {GRAY}today {NV_GREEN}{today_t}{RESET} · {GRAY}peak/day {NV_LIME}{peak_d}{RESET} · {GRAY}streak {WHITE}{streak}d{RESET}",
+        f"{DARK_GRAY}effort:{effort} · mode:{perm_mode} · /stats heatmap · /help commands · @ files & tiers{RESET}",
+    ]
 
-    print(
-        f" {GRAY}Tokens:{RESET} {spark} {GRAY}today {NV_GREEN}{today_t}{RESET} · "
-        f"{GRAY}peak/day {NV_LIME}{peak_d}{RESET} · {GRAY}streak {WHITE}{streak}d{RESET} "
-        f"{DARK_GRAY}(/stats for heatmap){RESET}"
-    )
-    print(
-        f" {DARK_GRAY}effort:{effort} · mode:{perm_mode} · "
-        f"type / for commands, @ for files & tiers{RESET}"
-    )
+    w = full_term_width()
+    logo_width = max(len(ln) for ln in NVIDIA_ASCII_LOGO)
+    start_row = (len(NVIDIA_ASCII_LOGO) - len(info_lines)) // 2
+
+    print()
+    if w >= logo_width + 62:
+        for idx, raw_line in enumerate(NVIDIA_ASCII_LOGO):
+            padded_logo = raw_line.ljust(logo_width)
+            colored_logo = _color_nv_logo_line(padded_logo)
+            info_idx = idx - start_row
+            if 0 <= info_idx < len(info_lines):
+                print(f"{colored_logo}    {info_lines[info_idx]}")
+            else:
+                print(colored_logo)
+    else:
+        for raw_line in NVIDIA_ASCII_LOGO:
+            print(_color_nv_logo_line(raw_line))
+        print()
+        for ln in info_lines:
+            print(f"  {ln}")
     print()
 
 
