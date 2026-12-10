@@ -1,5 +1,6 @@
 # nvchat 
-<img width="2520" height="1440" alt="image" src="https://github.com/user-attachments/assets/4341d0cd-6fc4-4400-9814-9c062b617eb4" />
+<img width="2519" height="1229" alt="image" src="https://github.com/user-attachments/assets/7f8ae80a-9dce-4b16-afb4-0a8960078aeb" />
+
 
 
 CLI tool for talking to [build.nvidia.com](https://build.nvidia.com) AIs on le terminal.
