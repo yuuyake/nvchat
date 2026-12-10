@@ -9,6 +9,7 @@ from pathlib import Path
 from .client import chat_completion, fetch_models
 from .composer import PromptComposer
 from .config import BASE_URL, CONFIG_DIR, HISTORY_FILE, get_api_key, get_tiers, load_config, save_config
+from .deps import ensure_dependencies, print_doctor_report
 from .router import SmartRouter
 from .storage import delete_session, list_sessions, load_session, new_session_id, save_session
 from .tools import READ_ONLY_TOOLS, TOOL_DEFINITIONS, ToolExecutor
@@ -44,17 +45,17 @@ EDIT_TOOLS = {"write_file", "edit_file"}
 PERM_MODES = ("guard", "auto-edits", "auto")
 
 AGENT_SYSTEM_PROMPT = """You are nvchat, an agentic desktop & coding AI running on the user's Linux Mint machine.
-You have tools to:
-- See the user's desktop (`screen_capture`, `screen_info`)
-- Control the mouse cursor (`mouse_control`) and keyboard (`keyboard_control`)
-- Run bash commands (`bash`), open new Mint desktop terminals (`open_terminal`), and manage background sessions (`terminal_session`)
-- Open URLs (`browser_open`), search the web (`web_search`), and fetch pages (`web_fetch`)
-- Read/write/edit/search workspace files (`read_file`, `write_file`, `edit_file`, `list_files`, `grep_search`)
+You have dedicated GUI tools powered by PyAutoGUI, pynput, and OpenCV:
+- Desktop vision & analysis: `screen_capture` (supports `grid=true` and `region=[x,y,w,h]`), `screen_info`, `screen_analyze` (OpenCV UI box detection, template matching, and screen diffing)
+- Mouse control: `mouse_control` (smooth PyAutoGUI/pynput cursor movement, move_rel, click, double_click, right_click, drag, scroll)
+- Keyboard control: `keyboard_control` (reliable pynput UTF-8 typing, hotkeys, key_down/key_up/hold)
+- Terminal & web: `bash`, `open_terminal`, `terminal_session`, `browser_open`, `web_search`, `web_fetch`
+- Workspace files: `read_file`, `write_file`, `edit_file`, `list_files`, `grep_search`
 
-Desktop GUI workflow rules:
-- ALWAYS call `screen_capture` (and optionally `screen_info`) BEFORE clicking or typing into GUI windows so you can see the exact layout and pixel coordinates.
-- After performing mouse clicks or typing in a GUI app, take another `screen_capture` to verify the result when needed.
-- Be concise, accurate, and careful with desktop actions.
+CRITICAL RULES:
+- NEVER run `xdotool`, `scrot`, or `import` via `bash`. ALWAYS use `screen_capture`, `screen_analyze`, `mouse_control`, and `keyboard_control` for all desktop vision and mouse/keyboard control!
+- ALWAYS call `screen_capture` (with `grid=true` when aiming at small buttons) BEFORE clicking or typing into GUI windows so you know exact pixel coordinates.
+- After GUI clicks/typing, call `screen_capture` or `screen_analyze(action='diff')` to verify the result.
 - Current working directory: {cwd}"""
 
 
@@ -66,9 +67,10 @@ def print_help() -> None:
   {NV_MINT}/router [auto|fast|smart|vision|heavy|manual]{RESET}  Set routing mode
   {NV_MINT}/effort [low|medium|high]{RESET}              Set reasoning & router effort level
   {NV_MINT}/status{RESET}                                Show active mode, tiers, folder & tokens
+  {NV_MINT}/doctor{RESET}                                Check PyAutoGUI, pynput, OpenCV & system tools
   {NV_MINT}/diff{RESET}                                  Show git status & diff summary
   {NV_MINT}/compact{RESET}                               Compress older turns to save tokens
-  {NV_MINT}/update [--force]{RESET}                      Pull latest updates from GitHub & reload
+  {NV_MINT}/update [--force]{RESET}                      Pull latest updates, install missing pkgs & reload
   {NV_MINT}/sessions{RESET}                              List auto-saved conversations
   {NV_MINT}/resume [num|id]{RESET}                       Resume last (or chosen) conversation
   {NV_MINT}/delete <num|id>{RESET}                       Delete a saved conversation
@@ -107,7 +109,7 @@ def expand_at_mentions(raw_prompt: str, executor: ToolExecutor) -> tuple[str, li
             continue
 
         if low == "@screen":
-            ok, summary, _ = executor.execute("screen_capture", {})
+            ok, summary, _ = executor.execute("screen_capture", {"grid": True})
             if ok and executor.pending_image:
                 images.append(executor.pending_image)
                 executor.pending_image = None
@@ -363,7 +365,7 @@ def run_agent_turn(
 
             tools_executed += 1
             ok, summary, detailed = executor.execute(fn_name, fn_args)
-            preview = detailed if fn_name in ("bash", "terminal_session", "web_search", "grep_search", "screen_info") else ""
+            preview = detailed if fn_name in ("bash", "terminal_session", "web_search", "grep_search", "screen_info", "screen_analyze") else ""
             print_tool_result(ok, summary, preview)
             messages.append({"role": "tool", "tool_call_id": tc["id"], "name": fn_name, "content": detailed})
             if executor.pending_image:
@@ -450,7 +452,7 @@ def main() -> None:
     cfg = load_config()
     tiers = get_tiers(cfg)
 
-    parser = argparse.ArgumentParser(prog="nvchat", description="Claude Code-style NVIDIA CLI for build.nvidia.com")
+    parser = argparse.ArgumentParser(prog="nvchat", description="NVIDIA NIM Beta Agentic CLI")
     parser.add_argument("prompt", nargs="*", help="One-shot prompt (omit for interactive UI)")
     parser.add_argument("-m", "--model", default=cfg.get("default_model", tiers["smart"]), help="Manual model ID")
     parser.add_argument("--router", choices=["auto", "fast", "smart", "vision", "heavy", "manual"], default=cfg.get("router_mode", "auto"))
@@ -459,7 +461,8 @@ def main() -> None:
     parser.add_argument("--resume", metavar="ID_OR_NUM", help="Resume a specific saved conversation")
     parser.add_argument("--sessions", action="store_true", help="List saved conversations and exit")
     parser.add_argument("--stats", action="store_true", help="Show token heatmap & peak usage stats")
-    parser.add_argument("--update", action="store_true", help="Update nvchat from GitHub repository")
+    parser.add_argument("--check", action="store_true", help="Check & install missing packages and show backend report")
+    parser.add_argument("--update", action="store_true", help="Update nvchat from GitHub and install missing packages")
     parser.add_argument("--force", action="store_true", help="Force update (stashes local repo edits)")
     parser.add_argument("--yolo", action="store_true", help="Start in auto mode (approve all tools)")
     parser.add_argument("--no-tools", action="store_true", help="Disable agentic tool calling")
@@ -475,6 +478,11 @@ def main() -> None:
 
     if args.update:
         run_update(force=args.force)
+        return
+
+    if args.check:
+        ensure_dependencies(auto_confirm=False, reexec_into_venv=True)
+        print_doctor_report()
         return
 
     if args.stats:
@@ -502,6 +510,9 @@ def main() -> None:
         for m in fetch_models(key, args.base_url, args.models):
             print(m)
         return
+
+    # Preflight check on every launch: ensures PyAutoGUI, pynput, OpenCV & apt tools are present
+    ensure_dependencies(auto_confirm=False, reexec_into_venv=True)
 
     api_key = get_api_key(cfg, required=True)
     cwd = Path.cwd()
@@ -605,6 +616,9 @@ def main() -> None:
                     break
                 elif cmd == "/help":
                     print_help()
+                elif cmd == "/doctor":
+                    ensure_dependencies(auto_confirm=False, reexec_into_venv=False)
+                    print_doctor_report()
                 elif cmd == "/update":
                     updated, _ = run_update(force=("--force" in arg or "-f" in arg))
                     if updated:
@@ -747,4 +761,3 @@ def main() -> None:
     finally:
         if turns > 0:
             save_session(session_id, messages, active_model, executor.cwd, turns, total_tools)
-            
