@@ -5,6 +5,7 @@ import shlex
 import shutil
 import struct
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -13,6 +14,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 from .config import SCREENS_DIR
+from .deps import find_moli_bin
 
 SESSION_DIR = Path("/tmp/nvchat_sessions")
 IGNORE_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".mypy_cache"}
@@ -246,7 +248,7 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "screen_info",
-            "description": "Get desktop resolution, current cursor (x, y) position, active window title, open windows list, and active GUI control libraries (PyAutoGUI/pynput/OpenCV).",
+            "description": "Get desktop resolution, current cursor (x, y) position, active window title, open windows list, and active GUI/browser backends.",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -254,17 +256,13 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "screen_capture",
-            "description": "Capture the Linux Mint desktop screenshot. Supports optional OpenCV coordinate grid overlay and region cropping/zooming for pinpoint click accuracy.",
+            "description": "Capture a desktop screenshot. Supports optional OpenCV coordinate grid overlay and region cropping/zooming.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "active_window_only": {"type": "boolean", "description": "Capture only focused window (default false)."},
-                    "grid": {"type": "boolean", "description": "Overlay subtle labeled 200px coordinate grid via OpenCV (default false)."},
-                    "region": {
-                        "type": "array",
-                        "items": {"type": "integer"},
-                        "description": "Optional [x, y, width, height] region to crop & inspect closely.",
-                    },
+                    "active_window_only": {"type": "boolean"},
+                    "grid": {"type": "boolean", "description": "Overlay labeled 200px coordinate grid via OpenCV."},
+                    "region": {"type": "array", "items": {"type": "integer"}, "description": "[x, y, width, height] region to zoom/crop."},
                 },
             },
         },
@@ -273,13 +271,13 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "screen_analyze",
-            "description": "Use OpenCV on the desktop screen to detect UI element bounding boxes/centers ('detect_ui'), find a template image ('find_template'), or detect changed screen regions since last capture ('diff').",
+            "description": "Use OpenCV on the desktop screen to detect UI element bounding boxes ('detect_ui'), find a template image ('find_template'), or detect changed screen regions ('diff').",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["detect_ui", "find_template", "diff"]},
-                    "template_path": {"type": "string", "description": "Path to template image (for find_template)."},
-                    "threshold": {"type": "number", "description": "Match confidence 0.0-1.0 (default 0.8)."},
+                    "template_path": {"type": "string"},
+                    "threshold": {"type": "number"},
                 },
                 "required": ["action"],
             },
@@ -289,23 +287,20 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "mouse_control",
-            "description": "Control the mouse cursor smoothly using PyAutoGUI + pynput (move, move_rel, click, double_click, right_click, middle_click, mouse_down, mouse_up, drag, scroll).",
+            "description": "Control the mouse cursor smoothly using PyAutoGUI + pynput.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["move", "move_rel", "click", "double_click", "right_click", "middle_click", "mouse_down", "mouse_up", "drag", "scroll"],
-                    },
-                    "x": {"type": "integer", "description": "Target X pixel coordinate."},
-                    "y": {"type": "integer", "description": "Target Y pixel coordinate."},
-                    "dx": {"type": "integer", "description": "Relative X offset (for move_rel)."},
-                    "dy": {"type": "integer", "description": "Relative Y offset (for move_rel)."},
-                    "to_x": {"type": "integer", "description": "Destination X coordinate (for drag)."},
-                    "to_y": {"type": "integer", "description": "Destination Y coordinate (for drag)."},
-                    "duration": {"type": "number", "description": "Smooth glide duration in seconds (default 0.2)."},
+                    "action": {"type": "string", "enum": ["move", "move_rel", "click", "double_click", "right_click", "middle_click", "mouse_down", "mouse_up", "drag", "scroll"]},
+                    "x": {"type": "integer"},
+                    "y": {"type": "integer"},
+                    "dx": {"type": "integer"},
+                    "dy": {"type": "integer"},
+                    "to_x": {"type": "integer"},
+                    "to_y": {"type": "integer"},
+                    "duration": {"type": "number"},
                     "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
-                    "amount": {"type": "integer", "description": "Scroll ticks (default 4)."},
+                    "amount": {"type": "integer"},
                 },
                 "required": ["action"],
             },
@@ -315,15 +310,15 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "keyboard_control",
-            "description": "Control keyboard via pynput + PyAutoGUI: type UTF-8 text reliably, press hotkeys ('ctrl+c', 'alt+Tab', 'Super_L'), or hold/release keys.",
+            "description": "Control keyboard via pynput + PyAutoGUI (type UTF-8 text, hotkeys like 'ctrl+c' or 'alt+Tab', key_down/key_up/hold).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["type", "key", "key_down", "key_up", "hold"]},
-                    "text": {"type": "string", "description": "Text string to type (action='type')."},
-                    "keys": {"type": "string", "description": "Key or hotkey combo like 'Return', 'ctrl+c', 'alt+Tab'."},
-                    "delay_ms": {"type": "integer", "description": "Delay between characters in ms (default 12)."},
-                    "duration": {"type": "number", "description": "Seconds to hold key (for action='hold', default 0.5)."},
+                    "text": {"type": "string"},
+                    "keys": {"type": "string"},
+                    "delay_ms": {"type": "integer"},
+                    "duration": {"type": "number"},
                 },
                 "required": ["action"],
             },
@@ -332,8 +327,70 @@ TOOL_DEFINITIONS = [
     {
         "type": "function",
         "function": {
+            "name": "web_fetch",
+            "description": "Fetch and render any webpage using Moli (Rust V8 headless browser). Returns clean Markdown, semantic DOM tree, HTML, or a headless webpage screenshot.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "Webpage URL to fetch."},
+                    "format": {
+                        "type": "string",
+                        "enum": ["markdown", "semantic_tree", "html", "screenshot"],
+                    },
+                    "wait_selector": {"type": "string", "description": "Optional CSS selector to wait for."},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Search the web (DuckDuckGo + Moli fallback) and return titles, URLs, and snippets.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "limit": {"type": "integer"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "moli_server",
+            "description": "Start, stop, or inspect the Moli headless browser automation server (CDP + WebDriver Classic + WebDriver BiDi).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["start", "stop", "status"]},
+                    "port": {"type": "integer"},
+                    "layout": {"type": "boolean"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser_open",
+            "description": "Open a URL visually in the user's desktop browser.",
+            "parameters": {
+                "type": "object",
+                "properties": {"url": {"type": "string"}},
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "bash",
-            "description": "Execute a bash command in the current working directory on Linux Mint.",
+            "description": "Execute a shell command in the current working directory.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -348,7 +405,7 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "open_terminal",
-            "description": "Open a new visible Linux Mint desktop terminal window, optionally running a command.",
+            "description": "Open a new visible desktop terminal window, optionally running a command.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -374,48 +431,6 @@ TOOL_DEFINITIONS = [
                     "lines": {"type": "integer"},
                 },
                 "required": ["action"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "browser_open",
-            "description": "Open a URL in the Linux Mint desktop browser.",
-            "parameters": {
-                "type": "object",
-                "properties": {"url": {"type": "string"}},
-                "required": ["url"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "web_search",
-            "description": "Search the web via DuckDuckGo and return titles, URLs, and snippets.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string"},
-                    "limit": {"type": "integer"},
-                },
-                "required": ["query"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "web_fetch",
-            "description": "Fetch a web page URL and extract clean readable text and links.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "url": {"type": "string"},
-                    "render_js": {"type": "boolean"},
-                },
-                "required": ["url"],
             },
         },
     },
@@ -502,6 +517,8 @@ class ToolExecutor:
     def __init__(self, cwd: Path) -> None:
         self.cwd = cwd
         self._bg_procs: dict[str, dict] = {}
+        self._moli_proc: subprocess.Popen | None = None
+        self._moli_port: int = 9222
         self.pending_image: dict | None = None
         self.prev_screen_path: Path | None = None
         self.last_screen_path: Path | None = None
@@ -573,6 +590,11 @@ class ToolExecutor:
                 except Exception:
                     pass
 
+        if sys.platform == "darwin" and shutil.which("screencapture"):
+            res = subprocess.run(["screencapture", "-x", str(png_path)], capture_output=True, text=True)
+            if res.returncode == 0 and png_path.exists():
+                return png_path
+
         session_type = os.environ.get("XDG_SESSION_TYPE", "").lower()
         if session_type == "wayland" and shutil.which("grim"):
             res = subprocess.run(["grim", str(png_path)], capture_output=True, text=True)
@@ -607,10 +629,12 @@ class ToolExecutor:
         pag = _get_pyautogui() is not None
         pm, _ = _get_pynput()
         cv2, _ = _get_cv2()
+        moli = find_moli_bin()
         backends = [
             f"PyAutoGUI={'yes' if pag else 'no'}",
             f"pynput={'yes' if pm else 'no'}",
             f"OpenCV={'yes' if cv2 else 'no'}",
+            f"Moli={'yes' if moli else 'no'}",
             f"xdotool={'yes' if shutil.which('xdotool') else 'no'}",
         ]
         out = (
@@ -630,9 +654,8 @@ class ToolExecutor:
 
         raw_path = self._capture_raw_screen(active_only=active_only)
         if raw_path is None:
-            return False, "No screenshot tool found", "Run bash install.sh (or sudo apt install -y scrot xdotool)."
+            return False, "No screenshot tool found", "Run 'nvchat --check' to install screenshot tools."
 
-        # Keep clean raw capture history for OpenCV diffing
         if self.last_screen_path and self.last_screen_path.exists():
             self.prev_screen_path = self.last_screen_path
         self.last_screen_path = raw_path
@@ -689,7 +712,7 @@ class ToolExecutor:
     def _tool_screen_analyze(self, args: dict) -> tuple[bool, str, str]:
         cv2, np = _get_cv2()
         if cv2 is None:
-            return False, "OpenCV not installed", "Run 'bash ~/nvchat/install.sh' to install opencv-python-headless."
+            return False, "OpenCV not installed", "Run 'nvchat --check' to install opencv-python-headless."
 
         action = args["action"]
         cur_path = self._capture_raw_screen(active_only=False)
@@ -700,8 +723,7 @@ class ToolExecutor:
             return False, "Read failed", "OpenCV could not read screenshot."
 
         if action == "find_template":
-            t_raw = args.get("template_path", "")
-            tp = self._resolve(t_raw)
+            tp = self._resolve(args.get("template_path", ""))
             if not tp.is_file():
                 return False, f"Template missing: {tp}", f"Template file not found: {tp}"
             tmpl = cv2.imread(str(tp))
@@ -712,11 +734,10 @@ class ToolExecutor:
             th, tw = tmpl.shape[:2]
             cx, cy = max_loc[0] + tw // 2, max_loc[1] + th // 2
             thresh = float(args.get("threshold", 0.8))
-            found = max_v >= thresh
             return (
-                found,
+                max_v >= thresh,
                 f"match={max_v:.3f} @ ({cx},{cy})",
-                f"Template match confidence={max_v:.3f} (threshold={thresh}). Bounding box=({max_loc[0]}, {max_loc[1]}, {tw}, {th}), center=({cx}, {cy}).",
+                f"Template match confidence={max_v:.3f} (threshold={thresh}). Box=({max_loc[0]}, {max_loc[1]}, {tw}, {th}), center=({cx}, {cy}).",
             )
 
         if action == "diff":
@@ -776,8 +797,7 @@ class ToolExecutor:
                     return False, "Missing x,y", "move requires x and y."
                 pag.moveTo(int(x), int(y), duration=duration)
             elif action == "move_rel":
-                dx, dy = int(args.get("dx", 0)), int(args.get("dy", 0))
-                pag.moveRel(dx, dy, duration=duration)
+                pag.moveRel(int(args.get("dx", 0)), int(args.get("dy", 0)), duration=duration)
             elif action in ("click", "double_click", "right_click", "middle_click"):
                 if x is not None and y is not None:
                     pag.moveTo(int(x), int(y), duration=duration)
@@ -794,10 +814,7 @@ class ToolExecutor:
                     pag.moveTo(int(x), int(y), duration=duration)
                 if pynput_mouse:
                     ctrl = pynput_mouse.Controller()
-                    if action == "mouse_down":
-                        ctrl.press(pynput_mouse.Button.left)
-                    else:
-                        ctrl.release(pynput_mouse.Button.left)
+                    ctrl.press(pynput_mouse.Button.left) if action == "mouse_down" else ctrl.release(pynput_mouse.Button.left)
                 else:
                     pag.mouseDown() if action == "mouse_down" else pag.mouseUp()
             elif action == "drag":
@@ -828,11 +845,10 @@ class ToolExecutor:
 
             time.sleep(0.15)
             pos = pag.position()
-            return True, f"{action} @ ({pos.x},{pos.y})", f"Executed {action} via PyAutoGUI/pynput. Cursor now at ({pos.x}, {pos.y})."
+            return True, f"{action} @ ({pos.x},{pos.y}) [PyAutoGUI]", f"Executed {action} via PyAutoGUI/pynput. Cursor now at ({pos.x}, {pos.y})."
 
-        # Fallback to xdotool if PyAutoGUI isn't available
         if not shutil.which("xdotool"):
-            return False, "Missing PyAutoGUI & xdotool", "Run 'bash ~/nvchat/install.sh' to install PyAutoGUI + xdotool."
+            return False, "Missing PyAutoGUI & xdotool", "Run 'nvchat --check' to install PyAutoGUI + pynput."
 
         cmd = ["xdotool"]
         if x is not None and y is not None:
@@ -870,7 +886,7 @@ class ToolExecutor:
             return False, "xdotool failed", res.stderr.strip()
         time.sleep(0.15)
         loc = subprocess.run(["xdotool", "getmouselocation"], capture_output=True, text=True).stdout.strip()
-        return True, f"{action} (xdotool)", f"Executed {action}. {loc}"
+        return True, f"{action} (xdotool fallback)", f"Executed {action}. {loc}"
 
     def _tool_keyboard_control(self, args: dict) -> tuple[bool, str, str]:
         action = args["action"]
@@ -901,7 +917,7 @@ class ToolExecutor:
                 if res.returncode != 0:
                     return False, "Typing failed", res.stderr.strip()
                 return True, f"Typed {len(text)} chars (xdotool)", f"Typed {len(text)} characters."
-            return False, "No keyboard backend", "Run 'bash ~/nvchat/install.sh' to install pynput + PyAutoGUI."
+            return False, "No keyboard backend", "Run 'nvchat --check' to install pynput + PyAutoGUI."
 
         raw_keys = args.get("keys", "").strip()
         if not raw_keys:
@@ -947,7 +963,161 @@ class ToolExecutor:
                     return False, f"Key '{norm}' failed", res.stderr.strip()
                 return True, f"Pressed {norm} (xdotool)", f"Pressed {norm}."
 
-        return False, f"Unsupported keyboard action: {action}", "Install pynput + PyAutoGUI via install.sh."
+        return False, f"Unsupported keyboard action: {action}", "Install pynput + PyAutoGUI via 'nvchat --check'."
+
+    def _run_moli_fetch(self, moli_bin: str, url: str, fmt: str, wait_selector: str = "") -> tuple[bool, bytes, str]:
+        dump_arg = "semantic_tree_text" if fmt == "semantic_tree" else fmt
+        base_flags = ["--dump", dump_arg]
+        if fmt == "screenshot":
+            base_flags = ["--layout", "--dump", "screenshot"]
+
+        candidates = []
+        if wait_selector:
+            candidates.append([moli_bin, "fetch", *base_flags, "--wait-selector", wait_selector, url])
+        else:
+            candidates.append([moli_bin, "fetch", *base_flags, "--wait", "done", url])
+            candidates.append([moli_bin, "fetch", *base_flags, "--wait-until", "done", url])
+        candidates.append([moli_bin, "fetch", *base_flags, url])
+
+        last_err = ""
+        for cmd in candidates:
+            res = subprocess.run(cmd, capture_output=True, timeout=35)
+            if res.returncode == 0 and res.stdout:
+                return True, res.stdout, ""
+            last_err = res.stderr.decode("utf-8", errors="replace").strip()
+            if "unexpected argument" not in last_err.lower() and "unknown" not in last_err.lower():
+                break
+        return False, b"", last_err or "moli fetch failed"
+
+    def _tool_web_fetch(self, args: dict) -> tuple[bool, str, str]:
+        url = args["url"].strip()
+        if not url.startswith(("http://", "https://")):
+            url = "https://" + url
+        fmt = (args.get("format") or "markdown").lower()
+        wait_selector = (args.get("wait_selector") or "").strip()
+
+        moli_bin = find_moli_bin()
+        if moli_bin:
+            ok, raw_bytes, _err = self._run_moli_fetch(moli_bin, url, fmt, wait_selector)
+            if ok:
+                if fmt == "screenshot":
+                    ts = time.strftime("%Y%m%d_%H%M%S")
+                    shot_path = SCREENS_DIR / f"moli_web_{ts}.png"
+                    shot_path.write_bytes(raw_bytes)
+                    w, h = _image_dimensions(shot_path)
+                    b64 = base64.b64encode(raw_bytes).decode("ascii")
+                    self.pending_image = {
+                        "url": f"data:image/png;base64,{b64}",
+                        "path": str(shot_path),
+                        "width": w,
+                        "height": h,
+                    }
+                    return True, f"Moli screenshot {w}x{h} ({len(raw_bytes) // 1024} KB)", f"Rendered headless webpage screenshot of {url} via Moli ({w}x{h}) saved to {shot_path}."
+                text = raw_bytes.decode("utf-8", errors="replace")
+                return True, f"Moli ({fmt}): {len(text)} chars", text[:16000]
+
+        if fmt == "screenshot":
+            return False, "Moli screenshot failed", "Moli could not render screenshot. Run 'nvchat --check' to verify Moli."
+
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            ctype = resp.headers.get("Content-Type", "")
+            raw = resp.read(500_000).decode("utf-8", errors="replace")
+            if "json" in ctype or "text/plain" in ctype or fmt == "html":
+                return True, f"Fetched {len(raw)} chars (urllib)", raw[:14000]
+        ext = _TextExtractor()
+        ext.feed(raw)
+        text = ext.get_text()
+        out = text[:12000]
+        if ext.links[:15]:
+            out += "\n\n[Top Links]\n" + "\n".join(f"- {lbl}: {href}" for lbl, href in ext.links[:15])
+        return True, f"Fetched {len(text)} chars (urllib)", out or "(empty page)"
+
+    def _tool_web_search(self, args: dict) -> tuple[bool, str, str]:
+        query = args["query"].strip()
+        limit = min(int(args.get("limit", 6)), 12)
+        search_url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote_plus(query)
+
+        html = ""
+        try:
+            req = urllib.request.Request(search_url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                html = resp.read().decode("utf-8", errors="replace")
+        except Exception:
+            html = ""
+
+        parser = _DuckDuckGoParser()
+        if html:
+            parser.feed(html)
+
+        results = parser.results[:limit]
+        if results:
+            lines = []
+            for i, r in enumerate(results, 1):
+                href = r["url"]
+                if "uddg=" in href:
+                    href = urllib.parse.parse_qs(urllib.parse.urlparse(href).query).get("uddg", [href])[0]
+                lines.append(f"{i}. {r['title'].strip()}\n   URL: {href}\n   {r['snippet'].strip()}")
+            return True, f"Found {len(results)} results", "\n\n".join(lines)
+
+        moli_bin = find_moli_bin()
+        if moli_bin:
+            ok, raw_bytes, _err = self._run_moli_fetch(moli_bin, search_url, "markdown")
+            if ok:
+                md = raw_bytes.decode("utf-8", errors="replace")
+                return True, "Searched via Moli", md[:12000]
+
+        return True, "0 results", "No search results parsed."
+
+    def _tool_moli_server(self, args: dict) -> tuple[bool, str, str]:
+        action = args["action"]
+        moli_bin = find_moli_bin()
+        if not moli_bin:
+            return False, "Moli not installed", "Run 'nvchat --check' to install Moli."
+
+        if action == "status":
+            if self._moli_proc and self._moli_proc.poll() is None:
+                return True, f"Running (port {self._moli_port}, pid {self._moli_proc.pid})", f"Moli automation server active on port {self._moli_port} (CDP/WebDriver)."
+            return True, "Stopped", "Moli automation server is not running."
+
+        if action == "stop":
+            if self._moli_proc and self._moli_proc.poll() is None:
+                self._moli_proc.terminate()
+                self._moli_proc.wait(timeout=5)
+                self._moli_proc = None
+                return True, "Stopped Moli server", "Terminated Moli server."
+            return True, "Already stopped", "Moli server was not running."
+
+        if action == "start":
+            if self._moli_proc and self._moli_proc.poll() is None:
+                return True, f"Already running (port {self._moli_port})", f"Moli server already active on port {self._moli_port}."
+            port = int(args.get("port", 9222))
+            layout = bool(args.get("layout", True))
+            cmd = [moli_bin, "serve", "--port", str(port)]
+            if layout:
+                cmd.append("--layout")
+            log_path = SESSION_DIR / "moli_serve.log"
+            fh = open(log_path, "w", encoding="utf-8")
+            self._moli_proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT, start_new_session=True)
+            self._moli_port = port
+            time.sleep(0.5)
+            if self._moli_proc.poll() is not None:
+                err_txt = log_path.read_text(encoding="utf-8", errors="replace")[-1000:]
+                return False, "Moli server exited", err_txt or "Failed to start moli serve."
+            return True, f"Moli serve on :{port} (pid {self._moli_proc.pid})", f"Moli CDP/WebDriver server listening on http://127.0.0.1:{port}."
+
+        return False, f"Unknown action: {action}", "Invalid moli_server action."
+
+    def _tool_browser_open(self, args: dict) -> tuple[bool, str, str]:
+        url = args["url"].strip()
+        if not url.startswith(("http://", "https://")):
+            url = "https://" + url
+        openers = ("open",) if sys.platform == "darwin" else ("xdg-open", "firefox", "google-chrome", "chromium", "brave-browser")
+        for browser in openers:
+            if shutil.which(browser):
+                proc = subprocess.Popen([browser, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                return True, f"Opened in {browser} (pid {proc.pid})", f"Opened {url} via {browser}."
+        return False, "No browser opener found", "Could not find a desktop browser opener."
 
     def _tool_bash(self, args: dict) -> tuple[bool, str, str]:
         cmd = args["command"]
@@ -970,6 +1140,12 @@ class ToolExecutor:
         title = args.get("title") or "nvchat terminal"
         shell_cmd = (f"{cmd}; exec bash" if keep_open else cmd) if cmd else ""
 
+        if sys.platform == "darwin" and shutil.which("osascript"):
+            script_cmd = f"cd {shlex.quote(target_cwd)}" + (f" && {cmd}" if cmd else "")
+            osa = f'tell application "Terminal" to do script "{script_cmd.replace(chr(34), chr(92) + chr(34))}"'
+            proc = subprocess.Popen(["osascript", "-e", osa], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            return True, f"Launched Terminal.app (pid {proc.pid})", f"Opened macOS Terminal in {target_cwd}."
+
         candidates = [
             ("gnome-terminal", lambda: ["gnome-terminal", f"--working-directory={target_cwd}", "--title", title] + (["--", "bash", "-lc", shell_cmd] if shell_cmd else [])),
             ("mate-terminal", lambda: ["mate-terminal", f"--working-directory={target_cwd}", "--title", title] + (["--", "bash", "-lc", shell_cmd] if shell_cmd else [])),
@@ -984,7 +1160,7 @@ class ToolExecutor:
             if shutil.which(bin_name):
                 proc = subprocess.Popen(build_cmd(), cwd=target_cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
                 return True, f"Launched {bin_name} (pid {proc.pid})", f"Opened new {bin_name} window (pid {proc.pid}) in {target_cwd}."
-        return False, "No terminal emulator found", "Install gnome-terminal, mate-terminal, or xfce4-terminal."
+        return False, "No terminal emulator found", "No supported desktop terminal emulator found."
 
     def _tool_terminal_session(self, args: dict) -> tuple[bool, str, str]:
         action = args["action"]
@@ -1051,64 +1227,6 @@ class ToolExecutor:
             entry["fh"].close()
             return True, f"Killed '{sid}'", f"Terminated '{sid}'."
         return False, "Unknown action", "Invalid action."
-
-    def _tool_browser_open(self, args: dict) -> tuple[bool, str, str]:
-        url = args["url"].strip()
-        if not url.startswith(("http://", "https://")):
-            url = "https://" + url
-        for browser in ("xdg-open", "firefox", "google-chrome", "chromium", "brave-browser"):
-            if shutil.which(browser):
-                proc = subprocess.Popen([browser, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-                return True, f"Opened in {browser} (pid {proc.pid})", f"Opened {url} via {browser}."
-        return False, "No browser opener found", "Could not find xdg-open or a desktop browser."
-
-    def _tool_web_search(self, args: dict) -> tuple[bool, str, str]:
-        query = args["query"].strip()
-        limit = min(int(args.get("limit", 6)), 12)
-        url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote_plus(query)
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            html = resp.read().decode("utf-8", errors="replace")
-        parser = _DuckDuckGoParser()
-        parser.feed(html)
-        results = parser.results[:limit]
-        if not results:
-            return True, "0 results", "No search results parsed."
-        lines = []
-        for i, r in enumerate(results, 1):
-            href = r["url"]
-            if "uddg=" in href:
-                href = urllib.parse.parse_qs(urllib.parse.urlparse(href).query).get("uddg", [href])[0]
-            lines.append(f"{i}. {r['title'].strip()}\n   URL: {href}\n   {r['snippet'].strip()}")
-        return True, f"Found {len(results)} results", "\n\n".join(lines)
-
-    def _tool_web_fetch(self, args: dict) -> tuple[bool, str, str]:
-        url = args["url"].strip()
-        if not url.startswith(("http://", "https://")):
-            url = "https://" + url
-        html = ""
-        if args.get("render_js"):
-            for chrome in ("google-chrome", "chromium", "chromium-browser"):
-                if shutil.which(chrome):
-                    res = subprocess.run([chrome, "--headless", "--disable-gpu", "--dump-dom", url], capture_output=True, text=True, timeout=20)
-                    if res.returncode == 0 and res.stdout:
-                        html = res.stdout
-                        break
-        if not html:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"})
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                ctype = resp.headers.get("Content-Type", "")
-                raw = resp.read(500_000).decode("utf-8", errors="replace")
-                if "json" in ctype or "text/plain" in ctype:
-                    return True, f"Fetched {len(raw)} chars", raw[:14000]
-                html = raw
-        ext = _TextExtractor()
-        ext.feed(html)
-        text = ext.get_text()
-        out = text[:12000]
-        if ext.links[:15]:
-            out += "\n\n[Top Links]\n" + "\n".join(f"- {lbl}: {href}" for lbl, href in ext.links[:15])
-        return True, f"Fetched {len(text)} chars", out or "(empty page)"
 
     def _tool_read_file(self, args: dict) -> tuple[bool, str, str]:
         p = self._resolve(args["path"])
@@ -1191,3 +1309,4 @@ class ToolExecutor:
             if len(hits) >= 80:
                 break
         return True, f"{len(hits)} matches", "\n".join(hits) or "(no matches)"
+        
