@@ -1,11 +1,13 @@
 import argparse
 import json
 import os
+import platform
 import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
 
+from . import __version__
 from .client import chat_completion, fetch_models
 from .composer import PromptComposer
 from .config import BASE_URL, CONFIG_DIR, HISTORY_FILE, get_api_key, get_tiers, load_config, save_config
@@ -44,19 +46,26 @@ from .usage import compute_stats, fmt_tokens, record_usage
 EDIT_TOOLS = {"write_file", "edit_file"}
 PERM_MODES = ("guard", "auto-edits", "auto")
 
-AGENT_SYSTEM_PROMPT = """You are nvchat, an agentic desktop & coding AI running on the user's Linux Mint machine.
-You have dedicated GUI tools powered by PyAutoGUI, pynput, and OpenCV:
+AGENT_SYSTEM_PROMPT = """You are nvchat, an agentic desktop & coding AI running on the user's {os_name} system.
+You have dedicated tools powered by PyAutoGUI, pynput, OpenCV, and Moli (Rust V8 headless browser):
 - Desktop vision & analysis: `screen_capture` (supports `grid=true` and `region=[x,y,w,h]`), `screen_info`, `screen_analyze` (OpenCV UI box detection, template matching, and screen diffing)
 - Mouse control: `mouse_control` (smooth PyAutoGUI/pynput cursor movement, move_rel, click, double_click, right_click, drag, scroll)
 - Keyboard control: `keyboard_control` (reliable pynput UTF-8 typing, hotkeys, key_down/key_up/hold)
-- Terminal & web: `bash`, `open_terminal`, `terminal_session`, `browser_open`, `web_search`, `web_fetch`
-- Workspace files: `read_file`, `write_file`, `edit_file`, `list_files`, `grep_search`
+- Headless Web (Moli): `web_fetch` (runs real JS with Moli; supports `format='markdown'`, `'semantic_tree'`, `'screenshot'`, `'html'`), `web_search`, `moli_server` (CDP/WebDriver server), and `browser_open` (desktop browser)
+- Terminal & files: `bash`, `open_terminal`, `terminal_session`, `read_file`, `write_file`, `edit_file`, `list_files`, `grep_search`
 
 CRITICAL RULES:
 - NEVER run `xdotool`, `scrot`, or `import` via `bash`. ALWAYS use `screen_capture`, `screen_analyze`, `mouse_control`, and `keyboard_control` for all desktop vision and mouse/keyboard control!
-- ALWAYS call `screen_capture` (with `grid=true` when aiming at small buttons) BEFORE clicking or typing into GUI windows so you know exact pixel coordinates.
-- After GUI clicks/typing, call `screen_capture` or `screen_analyze(action='diff')` to verify the result.
+- Prefer `web_fetch` (powered by Moli) for reading websites, SPAs, or taking headless webpage screenshots (`format='screenshot'`), and `web_search` for searching the web.
+- ALWAYS call `screen_capture` (with `grid=true` when aiming at small buttons) BEFORE clicking or typing into GUI windows.
 - Current working directory: {cwd}"""
+
+
+def _build_sys_prompt(cwd: Path) -> str:
+    return AGENT_SYSTEM_PROMPT.format(
+        os_name=f"{platform.system()} ({platform.machine()})",
+        cwd=str(cwd),
+    )
 
 
 def print_help() -> None:
@@ -67,7 +76,7 @@ def print_help() -> None:
   {NV_MINT}/router [auto|fast|smart|vision|heavy|manual]{RESET}  Set routing mode
   {NV_MINT}/effort [low|medium|high]{RESET}              Set reasoning & router effort level
   {NV_MINT}/status{RESET}                                Show active mode, tiers, folder & tokens
-  {NV_MINT}/doctor{RESET}                                Check PyAutoGUI, pynput, OpenCV & system tools
+  {NV_MINT}/doctor{RESET}                                Check PyAutoGUI, pynput, OpenCV, Moli & system tools
   {NV_MINT}/diff{RESET}                                  Show git status & diff summary
   {NV_MINT}/compact{RESET}                               Compress older turns to save tokens
   {NV_MINT}/update [--force]{RESET}                      Pull latest updates, install missing pkgs & reload
@@ -88,9 +97,9 @@ def print_help() -> None:
   {NV_MINT}@screen{RESET}                                Auto-capture & attach desktop screenshot
   {NV_MINT}@git{RESET}                                   Attach git status & diff into prompt
   {NV_MINT}@<filepath>{RESET}                            Attach a local file directly into prompt
-  {NV_MINT}@url:<https://...>{RESET}                     Fetch & attach webpage text into prompt
+  {NV_MINT}@url:<https://...>{RESET}                     Fetch & attach webpage text (via Moli) into prompt
 
-{DIM}Press Shift+Tab at the prompt to cycle: guard → auto-edits → auto mode on.{RESET}
+{DIM}Press Shift+Tab at the prompt to cycle: guard -> auto-edits -> auto mode on.{RESET}
 """
     )
 
@@ -130,9 +139,9 @@ def expand_at_mentions(raw_prompt: str, executor: ToolExecutor) -> tuple[str, li
         if low.startswith("@url:"):
             url = tok[5:]
             if url:
-                ok, summary, body = executor.execute("web_fetch", {"url": url})
+                ok, summary, body = executor.execute("web_fetch", {"url": url, "format": "markdown"})
                 if ok:
-                    attachments.append(f"=== URL: {url} ===\n{body[:8000]}")
+                    attachments.append(f"=== URL: {url} ===\n{body[:10000]}")
                     notes.append(f"@url ({summary})")
                 else:
                     notes.append(f"@url failed ({summary})")
@@ -376,7 +385,7 @@ def run_agent_turn(
             if active_model != router.tiers["vision"] and "vl" not in active_model.lower() and "vision" not in active_model.lower():
                 active_model = router.tiers["vision"]
                 used_tier = "vision"
-                print(f"{DIM}👁 Switched to vision model → {short_model(active_model)}{RESET}")
+                print(f"{DIM}👁 Switched to vision model -> {short_model(active_model)}{RESET}")
             for img in captured_images:
                 w, h = img.get("width", 0), img.get("height", 0)
                 dim_note = f" ({w}x{h} px)" if w and h else ""
@@ -384,7 +393,7 @@ def run_agent_turn(
                     {
                         "role": "user",
                         "content": [
-                            {"type": "text", "text": f"[Live Desktop Screenshot{dim_note}. Inspect the UI and use exact pixel coordinates if calling mouse_control.]"},
+                            {"type": "text", "text": f"[Captured Screenshot{dim_note}. Inspect visually and use exact pixel coordinates if calling mouse_control.]"},
                             {"type": "image_url", "image_url": {"url": img["url"]}},
                         ],
                     }
@@ -452,8 +461,9 @@ def main() -> None:
     cfg = load_config()
     tiers = get_tiers(cfg)
 
-    parser = argparse.ArgumentParser(prog="nvchat", description="NVIDIA NIM Beta Agentic CLI")
+    parser = argparse.ArgumentParser(prog="nvchat", description="Open-source NVIDIA NIM Agentic CLI for Linux & macOS")
     parser.add_argument("prompt", nargs="*", help="One-shot prompt (omit for interactive UI)")
+    parser.add_argument("-V", "--version", action="version", version=f"nvchat {__version__}")
     parser.add_argument("-m", "--model", default=cfg.get("default_model", tiers["smart"]), help="Manual model ID")
     parser.add_argument("--router", choices=["auto", "fast", "smart", "vision", "heavy", "manual"], default=cfg.get("router_mode", "auto"))
     parser.add_argument("--effort", choices=["low", "medium", "high"], default=cfg.get("effort", "medium"))
@@ -511,7 +521,6 @@ def main() -> None:
             print(m)
         return
 
-    # Preflight check on every launch: ensures PyAutoGUI, pynput, OpenCV & apt tools are present
     ensure_dependencies(auto_confirm=False, reexec_into_venv=True)
 
     api_key = get_api_key(cfg, required=True)
@@ -532,7 +541,7 @@ def main() -> None:
     always_allowed: set[str] = set()
 
     session_id = new_session_id()
-    messages = [{"role": "system", "content": AGENT_SYSTEM_PROMPT.format(cwd=str(cwd))}]
+    messages = [{"role": "system", "content": _build_sys_prompt(cwd)}]
     turns = 0
     total_tools = 0
     session_tokens = 0
@@ -716,13 +725,13 @@ def main() -> None:
                         target = executor._resolve(arg)
                         if target.is_dir():
                             executor.cwd = target
-                            messages[0]["content"] = AGENT_SYSTEM_PROMPT.format(cwd=str(target))
+                            messages[0]["content"] = _build_sys_prompt(target)
                             print(f"{NV_GREEN}Changed directory to:{RESET} {target}")
                         else:
                             print(f"{RED}Not a directory:{RESET} {target}")
                 elif cmd == "/clear":
                     session_id = new_session_id()
-                    messages = [{"role": "system", "content": AGENT_SYSTEM_PROMPT.format(cwd=str(executor.cwd))}]
+                    messages = [{"role": "system", "content": _build_sys_prompt(executor.cwd)}]
                     turns = 0
                     total_tools = 0
                     session_tokens = 0
@@ -761,3 +770,4 @@ def main() -> None:
     finally:
         if turns > 0:
             save_session(session_id, messages, active_model, executor.cwd, turns, total_tools)
+            
