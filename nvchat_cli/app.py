@@ -4,6 +4,7 @@ import os
 import platform
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -46,6 +47,15 @@ from .usage import compute_stats, fmt_tokens, record_usage
 EDIT_TOOLS = {"write_file", "edit_file"}
 PERM_MODES = ("guard", "auto-edits", "auto")
 
+VISION_FALLBACK_CANDIDATES = [
+    "nvidia/nemotron-nano-12b-v2-vl",
+    "meta/llama-4-maverick-17b-128e-instruct",
+    "meta/llama-4-scout-17b-16e-instruct",
+    "google/gemma-3-27b-it",
+    "qwen/qwen3.5-397b-a17b",
+    "mistralai/mistral-medium-3-instruct",
+]
+
 AGENT_SYSTEM_PROMPT = """You are nvchat, an agentic desktop & coding AI running on the user's {os_name} system.
 You have dedicated tools powered by PyAutoGUI, pynput, OpenCV, and Moli (Rust V8 headless browser):
 - Desktop vision & analysis: `screen_capture` (supports `grid=true` and `region=[x,y,w,h]`), `screen_info`, `screen_analyze` (OpenCV UI box detection, template matching, and screen diffing)
@@ -57,6 +67,7 @@ You have dedicated tools powered by PyAutoGUI, pynput, OpenCV, and Moli (Rust V8
 CRITICAL RULES:
 - NEVER run `xdotool`, `scrot`, or `import` via `bash`. ALWAYS use `screen_capture`, `screen_analyze`, `mouse_control`, and `keyboard_control` for all desktop vision and mouse/keyboard control!
 - Prefer `web_fetch` (powered by Moli) for reading websites, SPAs, or taking headless webpage screenshots (`format='screenshot'`), and `web_search` for searching the web.
+- If image screening is unavailable (HTTP 503), inspect websites using `web_fetch(format='html')` / `'semantic_tree'` and inspect the desktop via `screen_info` + `screen_analyze`.
 - ALWAYS call `screen_capture` (with `grid=true` when aiming at small buttons) BEFORE clicking or typing into GUI windows.
 - Current working directory: {cwd}"""
 
@@ -166,6 +177,24 @@ def expand_at_mentions(raw_prompt: str, executor: ToolExecutor) -> tuple[str, li
     return text_prompt, images, notes
 
 
+def _strip_all_images(messages: list[dict], note: str = "[image omitted]") -> bool:
+    removed = False
+    for m in messages:
+        if m.get("role") == "user" and isinstance(m.get("content"), list):
+            parts = [
+                p.get("text", "") if p.get("type") == "text" else note
+                for p in m["content"]
+                if isinstance(p, dict)
+            ]
+            m["content"] = "\n".join(p for p in parts if p)
+            removed = True
+    return removed
+
+
+def _has_active_images(messages: list[dict]) -> bool:
+    return any(m.get("role") == "user" and isinstance(m.get("content"), list) for m in messages)
+
+
 def prune_old_screenshots(messages: list[dict], keep_latest: int = 2) -> None:
     img_indices = [
         i for i, m in enumerate(messages)
@@ -178,6 +207,21 @@ def prune_old_screenshots(messages: list[dict], keep_latest: int = 2) -> None:
             if isinstance(p, dict)
         ]
         messages[idx]["content"] = "\n".join(p for p in parts if p)
+
+
+def _pick_vision_fallback(api_key: str, base_url: str, tried: set[str]) -> str | None:
+    try:
+        live = set(fetch_models(api_key, base_url))
+    except Exception:
+        live = set()
+    for cand in VISION_FALLBACK_CANDIDATES:
+        if cand not in tried and (not live or cand in live):
+            return cand
+    for m in sorted(live):
+        low = m.lower()
+        if m not in tried and ("vl" in low or "vision" in low):
+            return m
+    return None
 
 
 def run_agent_turn(
@@ -199,6 +243,7 @@ def run_agent_turn(
     always_allowed_tools: set[str],
     enable_tools: bool = True,
 ) -> tuple[str, str, int, str, int]:
+    turn_start_len = len(messages)
     expanded_prompt, pre_images, at_notes = expand_at_mentions(user_prompt, executor)
     for n in at_notes:
         print(f"{DIM}  📎 {n}{RESET}")
@@ -241,6 +286,8 @@ def run_agent_turn(
 
     tools_executed = 0
     turn_tokens = 0
+    tried_vision_models: set[str] = set()
+    retried_once_503 = False
 
     for _step in range(20):
         prune_old_screenshots(messages, keep_latest=2)
@@ -286,18 +333,44 @@ def run_agent_turn(
             if thinking_started:
                 print(f"\n{GRAY}╰───────────────────────────────────────────────{RESET}")
             err_msg = str(e)
-            if enable_tools and ("tool" in err_msg.lower() or "404" in err_msg or "image" in err_msg.lower()) and active_model != router.tiers["vision"]:
+            low_err = err_msg.lower()
+
+            # Handle transient 503/502/504/safety-screening outages
+            if any(code in low_err for code in ("http 503", "http 502", "http 504", "safety screening")):
+                if _has_active_images(messages):
+                    tried_vision_models.add(active_model)
+                    alt = _pick_vision_fallback(api_key, base_url, tried_vision_models)
+                    if alt and len(tried_vision_models) <= 2:
+                        print(f"{YELLOW}NVIDIA image screener returned 503 on {short_model(active_model)}; trying {short_model(alt)}...{RESET}")
+                        active_model = alt
+                        continue
+                    _strip_all_images(
+                        messages,
+                        "[Image omitted because NVIDIA NIM content safety screening returned HTTP 503. Continue using text/HTML/semantic_tree/screen_info/screen_analyze instead.]",
+                    )
+                    print(f"{YELLOW}NVIDIA image safety screening is temporarily down (503) — continuing with text/DOM/OpenCV tools...{RESET}")
+                    active_model = router.tiers["smart"]
+                    continue
+                if not retried_once_503:
+                    retried_once_503 = True
+                    print(f"{YELLOW}Transient {err_msg}; retrying in 1.5s...{RESET}")
+                    time.sleep(1.5)
+                    continue
+
+            if enable_tools and ("tool" in low_err or "404" in low_err or "image" in low_err) and active_model != router.tiers["vision"]:
                 print(f"{YELLOW}Switching to {short_model(router.tiers['vision'])} for compatibility...{RESET}")
                 active_model = router.tiers["vision"]
                 used_tier = "vision"
                 continue
+
             print(f"{RED}Error:{RESET} {err_msg}")
-            messages.pop()
+            del messages[turn_start_len:]
             return active_model, used_tier, tools_executed, perm_mode, turn_tokens
         except KeyboardInterrupt:
             spinner.stop()
             print(f"\n{YELLOW}[Interrupted]{RESET}")
             md.finish()
+            del messages[turn_start_len:]
             return active_model, used_tier, tools_executed, perm_mode, turn_tokens
 
         spinner.stop()
