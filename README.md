@@ -59,3 +59,4 @@ rm -rf ~/nvchat ~/.local/share/nvchat ~/.config/nvchat /tmp/nvchat_sessions /tmp
 ## Showcase
 
 *Showcase video soon*
+AI is being actively used for this Project. This Project is like 20% Ai 
