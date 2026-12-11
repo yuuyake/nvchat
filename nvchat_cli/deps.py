@@ -13,8 +13,10 @@ REQ_FILE = REPO_DIR / "requirements.txt"
 VENV_DIR = Path.home() / ".local" / "share" / "nvchat" / "venv"
 VENV_PY = VENV_DIR / "bin" / "python3"
 REQ_HASH_FILE = VENV_DIR / ".req_sha256"
+MOLI_INSTALLER_URL = "https://github.com/lexmount/moli/releases/latest/download/moli-installer.sh"
 
 APT_BIN_CHECKS = {
+    "curl": "curl",
     "xdotool": "xdotool",
     "scrot": "scrot",
     "wmctrl": "wmctrl",
@@ -27,6 +29,21 @@ PY_MODULE_TO_PIP = {
     "cv2": "opencv-python-headless",
     "PIL": "pillow",
 }
+
+
+def find_moli_bin() -> str | None:
+    found = shutil.which("moli")
+    if found:
+        return found
+    for cand in (
+        Path.home() / ".local" / "bin" / "moli",
+        Path.home() / ".moli" / "bin" / "moli",
+        Path.home() / ".cargo" / "bin" / "moli",
+        Path("/usr/local/bin/moli"),
+    ):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return None
 
 
 def _req_hash() -> str:
@@ -47,8 +64,8 @@ def _venv_has_module(mod_name: str) -> bool:
     return res.returncode == 0
 
 
-def check_missing() -> tuple[list[str], list[str]]:
-    """Returns (missing_apt_packages, missing_pip_packages)."""
+def check_missing() -> tuple[list[str], list[str], bool]:
+    """Returns (missing_apt_packages, missing_pip_packages, missing_moli)."""
     missing_apt: list[str] = []
     for binary, pkg in APT_BIN_CHECKS.items():
         if not shutil.which(binary):
@@ -72,18 +89,18 @@ def check_missing() -> tuple[list[str], list[str]]:
             if cur_h and cur_h != old_h and not missing_pip:
                 missing_pip = ["requirements.txt"]
 
-    return sorted(set(missing_apt)), missing_pip
+    missing_moli = find_moli_bin() is None
+    return sorted(set(missing_apt)), missing_pip, missing_moli
 
 
 def ensure_dependencies(auto_confirm: bool = False, reexec_into_venv: bool = True) -> bool:
     """
     Fast preflight check on startup and after /update.
-    Installs missing apt/pip packages if needed, and re-execs into venv if outside it.
-    Returns True if everything is ready.
+    Installs missing apt/pip packages and Moli browser if needed, then re-execs into venv.
     """
-    missing_apt, missing_pip = check_missing()
+    missing_apt, missing_pip, missing_moli = check_missing()
 
-    if not missing_apt and not missing_pip:
+    if not missing_apt and not missing_pip and not missing_moli:
         if reexec_into_venv and VENV_PY.exists() and Path(sys.prefix) != VENV_DIR and os.environ.get("NVCHAT_IN_VENV") != "1":
             os.environ["NVCHAT_IN_VENV"] = "1"
             os.execv(str(VENV_PY), [str(VENV_PY), str(REPO_DIR / "nvchat"), *sys.argv[1:]])
@@ -94,6 +111,8 @@ def ensure_dependencies(auto_confirm: bool = False, reexec_into_venv: bool = Tru
         print(f"  {GRAY}System (apt):{RESET} {', '.join(missing_apt)}")
     if missing_pip:
         print(f"  {GRAY}Python (venv):{RESET} {', '.join(missing_pip)}")
+    if missing_moli:
+        print(f"  {GRAY}Web Browser :{RESET} moli (lexmount/moli Rust headless browser)")
 
     if not auto_confirm:
         if not sys.stdin.isatty():
@@ -133,7 +152,20 @@ def ensure_dependencies(auto_confirm: bool = False, reexec_into_venv: bool = Tru
         if REQ_FILE.exists():
             REQ_HASH_FILE.write_text(_req_hash() + "\n", encoding="utf-8")
 
-    print(f"{NV_GREEN}✓ All dependencies installed!{RESET}\n")
+    if missing_moli:
+        print(f"\n{NV_MINT}==> Installing Moli headless browser...{RESET}")
+        mr = subprocess.run(
+            ["bash", "-c", f"curl --proto '=https' --tlsv1.2 -fsSL {MOLI_INSTALLER_URL} | sh"]
+        )
+        moli_alt = Path.home() / ".moli" / "bin" / "moli"
+        local_moli = Path.home() / ".local" / "bin" / "moli"
+        if moli_alt.exists() and not local_moli.exists():
+            local_moli.parent.mkdir(parents=True, exist_ok=True)
+            local_moli.symlink_to(moli_alt)
+        if mr.returncode != 0 or find_moli_bin() is None:
+            print(f"{YELLOW}Moli install skipped/failed — web_fetch will use urllib fallback.{RESET}")
+
+    print(f"{NV_GREEN}✓ Dependency setup finished!{RESET}\n")
 
     if reexec_into_venv and VENV_PY.exists() and Path(sys.prefix) != VENV_DIR and os.environ.get("NVCHAT_IN_VENV") != "1":
         os.environ["NVCHAT_IN_VENV"] = "1"
@@ -143,6 +175,12 @@ def ensure_dependencies(auto_confirm: bool = False, reexec_into_venv: bool = Tru
 
 
 def print_doctor_report() -> None:
+    moli_bin = find_moli_bin()
+    moli_ver = ""
+    if moli_bin:
+        vr = subprocess.run([moli_bin, "--version"], capture_output=True, text=True)
+        moli_ver = vr.stdout.strip() or vr.stderr.strip()
+
     rows = [
         f"{NV_GREEN}{BOLD}◆ nvchat Environment & Backend Check{RESET}",
         f"  {GRAY}Python      {RESET}{sys.executable}",
@@ -156,12 +194,14 @@ def print_doctor_report() -> None:
         status = f"{NV_GREEN}✓ installed{RESET}" if ok else f"{RED}✗ missing{RESET}"
         rows.append(f"  {GRAY}{label:<12}{RESET}{status}")
 
-    for b in ("xdotool", "scrot", "wmctrl", "tmux"):
+    moli_status = f"{NV_GREEN}✓ {moli_ver or moli_bin}{RESET}" if moli_bin else f"{RED}✗ missing{RESET}"
+    rows.append(f"  {GRAY}{'Moli':<12}{RESET}{moli_status}")
+
+    for b in ("curl", "xdotool", "scrot", "wmctrl", "tmux"):
         ok = shutil.which(b) is not None
         status = f"{NV_GREEN}✓ installed{RESET}" if ok else f"{RED}✗ missing{RESET}"
         rows.append(f"  {GRAY}{b:<12}{RESET}{status}")
 
-    # Test actual GUI import when DISPLAY is present
     if os.environ.get("DISPLAY"):
         rows.append("")
         for label, stmt in [
@@ -177,3 +217,4 @@ def print_doctor_report() -> None:
 
     draw_box(rows, border_color=NV_EMERALD)
     print()
+    
