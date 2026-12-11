@@ -1,21 +1,23 @@
 # nvchat 
-<img width="2519" height="1229" alt="image" src="https://github.com/user-attachments/assets/7f8ae80a-9dce-4b16-afb4-0a8960078aeb" />
+<img width="2519" height="1229" alt="image" src="https://github.com/user-attachments/assets/77490e2b-b019-441b-98e3-f30beadd0f0b" />
 
+> **Still in Work:** `nvchat` is actively being updated and fixed!
 
-
-CLI tool for talking to [build.nvidia.com](https://build.nvidia.com) AIs on le terminal.
+An open-source terminal & desktop AI CLI for [build.nvidia.com](https://build.nvidia.com) (NVIDIA NIM), built for **Linux & macOS**.
 
 ## Download & Install
 
+`install.sh` automatically installs required system packages, sets up an isolated Python environment (**PyAutoGUI**, **pynput**, **OpenCV**, **Pillow**), and installs the **Moli** headless browser:
+
 ```bash
-sudo apt update && sudo apt install -y xdotool scrot wmctrl tmux
 git clone https://github.com/yuuyake/nvchat.git ~/nvchat
 cd ~/nvchat
 chmod +x nvchat install.sh
 bash install.sh
-grep -qxF 'export PATH="$HOME/.local/bin:$PATH"' ~/.bashrc || echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
 source ~/.bashrc
 ```
+
+*(Supports Debian/Ubuntu/Mint `apt`, Fedora `dnf`, Arch `pacman`, openSUSE `zypper`, and macOS `brew`.)*
 
 ## Set Your API Key
 
@@ -25,7 +27,7 @@ Get a free API key at [build.nvidia.com/settings/api-keys](https://build.nvidia.
 nvchat --set-key
 ```
 
-Or export it in `~/.bashrc`:
+Or export it in your shell profile (`~/.bashrc` or `~/.zshrc`):
 
 ```bash
 export NVIDIA_API_KEY="nvapi-your-key-here"
@@ -36,7 +38,7 @@ export NVIDIA_API_KEY="nvapi-your-key-here"
 ```bash
 nvchat --update
 ```
-*(Or type `/update` inside `nvchat`.)*
+*(Or type `/update` inside `nvchat` to pull updates and install any new packages.)*
 
 ## Uninstall
 
@@ -44,16 +46,16 @@ nvchat --update
 
 ```bash
 rm -f ~/.local/bin/nvchat
-rm -rf ~/nvchat /tmp/nvchat_sessions /tmp/nvchat_screens
+rm -rf ~/nvchat ~/.local/share/nvchat /tmp/nvchat_sessions /tmp/nvchat_screens
 ```
 
 **Full uninstall (also deletes your API key, history, stats & saved conversations):**
 
 ```bash
 rm -f ~/.local/bin/nvchat
-rm -rf ~/nvchat ~/.config/nvchat /tmp/nvchat_sessions /tmp/nvchat_screens
+rm -rf ~/nvchat ~/.local/share/nvchat ~/.config/nvchat /tmp/nvchat_sessions /tmp/nvchat_screens
 ```
 
 ## Showcase
 
-*Showcase video coming soon *
+*Showcase video soon*
