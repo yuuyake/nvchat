@@ -1,11 +1,14 @@
 import difflib
 import os
 import re
+import select
 import shutil
 import subprocess
 import sys
+import termios
 import threading
 import time
+import tty
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -212,7 +215,7 @@ def print_banner(router_mode: str, tiers: dict[str, str], active_model: str, cwd
         f"{DARK_GRAY}build.nvidia.com · session {session_id}{RESET}",
         "",
         f"{GRAY}Tokens:{RESET} {spark} {GRAY}today {NV_GREEN}{today_t}{RESET} · {GRAY}peak/day {NV_LIME}{peak_d}{RESET} · {GRAY}streak {WHITE}{streak}d{RESET}",
-        f"{DARK_GRAY}effort:{effort} · mode:{perm_mode} · /stats heatmap · /help commands · @ files & tiers{RESET}",
+        f"{DARK_GRAY}effort:{effort} · mode:{perm_mode} · /stats heatmap · /doctor · Shift+Q stop AI{RESET}",
     ]
 
     w = full_term_width()
@@ -356,11 +359,62 @@ def print_sessions_table(sessions: list[dict], current_id: str) -> None:
     print(f"\n{DIM}Use /resume <number or id> to load a conversation.{RESET}\n")
 
 
+class CancelKeyWatcher:
+    """Listens in cbreak mode for Shift+Q ('Q') to cancel AI thinking/streaming immediately."""
+
+    def __init__(self, cancel_event: threading.Event, target_bytes: bytes = b"Q") -> None:
+        self.cancel_event = cancel_event
+        self.target_bytes = target_bytes
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._fd: int | None = None
+        self._old_attrs = None
+
+    def __enter__(self) -> threading.Event:
+        if not sys.stdin.isatty():
+            return self.cancel_event
+        try:
+            self._fd = sys.stdin.fileno()
+            self._old_attrs = termios.tcgetattr(self._fd)
+            tty.setcbreak(self._fd)
+            self._thread = threading.Thread(target=self._watch, daemon=True)
+            self._thread.start()
+        except Exception:
+            self._fd = None
+        return self.cancel_event
+
+    def _watch(self) -> None:
+        fd = self._fd
+        if fd is None:
+            return
+        while not self._stop.is_set() and not self.cancel_event.is_set():
+            try:
+                r, _, _ = select.select([fd], [], [], 0.05)
+                if r:
+                    data = os.read(fd, 16)
+                    if self.target_bytes in data:
+                        self.cancel_event.set()
+                        break
+            except Exception:
+                break
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=0.3)
+        if self._fd is not None and self._old_attrs is not None:
+            try:
+                termios.tcsetattr(self._fd, termios.TCSADRAIN, self._old_attrs)
+            except Exception:
+                pass
+
+
 class Spinner:
     FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 
-    def __init__(self, label: str = "Working") -> None:
+    def __init__(self, label: str = "Working", hint: str = "Shift+Q to stop") -> None:
         self.label = label
+        self.hint = hint
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._start = time.monotonic()
@@ -382,7 +436,8 @@ class Spinner:
         while not self._stop_event.is_set():
             elapsed = time.monotonic() - self._start
             frame = self.FRAMES[idx % len(self.FRAMES)]
-            sys.stdout.write(f"\r\033[2K{NV_GREEN}{frame}{RESET} {DIM}{self.label} ({elapsed:.1f}s){RESET}")
+            hint_txt = f" {DARK_GRAY}[{self.hint}]{RESET}" if self.hint else ""
+            sys.stdout.write(f"\r\033[2K{NV_GREEN}{frame}{RESET} {DIM}{self.label} ({elapsed:.1f}s){RESET}{hint_txt}")
             sys.stdout.flush()
             idx += 1
             time.sleep(0.08)
@@ -406,14 +461,31 @@ def print_route_badge(tier: str, model: str, reason: str, ms: float) -> None:
 
 def format_tool_header(name: str, args: dict) -> str:
     if name == "screen_capture":
-        preview = "active window" if args.get("active_window_only") else "full desktop"
+        flags = []
+        if args.get("grid"):
+            flags.append("grid")
+        if args.get("region"):
+            flags.append("region")
+        flags.append("active window" if args.get("active_window_only") else "desktop")
+        preview = ", ".join(flags)
     elif name == "screen_info":
-        preview = "resolution, cursor & windows"
+        preview = "resolution, cursor & backends"
+    elif name == "screen_analyze":
+        preview = args.get("action", "")
+        if args.get("template_path"):
+            preview += f": {args['template_path']}"
     elif name == "mouse_control":
         act = args.get("action", "")
-        preview = f"{act} ({args['x']}, {args['y']})" if ("x" in args and "y" in args) else f"{act} {args.get('direction', '')}".strip()
+        if "x" in args and "y" in args:
+            preview = f"{act} ({args['x']}, {args['y']})"
+        elif "dx" in args or "dy" in args:
+            preview = f"{act} ({args.get('dx', 0)}, {args.get('dy', 0)})"
+        else:
+            preview = f"{act} {args.get('direction', '')}".strip()
     elif name == "keyboard_control":
         preview = f"{args.get('action', '')}: {args.get('text') or args.get('keys', '')}"
+    elif name == "moli_server":
+        preview = f"{args.get('action', '')} :{args.get('port', 9222)}"
     elif name == "bash":
         preview = args.get("command", "").replace("\n", " ; ")
     elif name == "open_terminal":
@@ -426,7 +498,10 @@ def format_tool_header(name: str, args: dict) -> str:
         preview = args.get("path", ".")
     elif name == "grep_search":
         preview = f"/{args.get('pattern', '')}/ in {args.get('path', '.')}"
-    elif name in ("browser_open", "web_fetch"):
+    elif name == "web_fetch":
+        fmt = args.get("format", "markdown")
+        preview = f"[{fmt}] {args.get('url', '')}"
+    elif name == "browser_open":
         preview = args.get("url", "")
     elif name == "web_search":
         preview = args.get("query", "")
@@ -558,4 +633,3 @@ class StreamMarkdownPrinter:
             self._in_code = False
         if self._started:
             sys.stdout.flush()
-            
