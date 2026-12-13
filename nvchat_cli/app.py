@@ -1,4 +1,5 @@
 import argparse
+import inspect
 import json
 import os
 import platform
@@ -64,8 +65,10 @@ You have dedicated tools powered by PyAutoGUI, pynput, OpenCV, and Moli (Rust V8
 - Terminal & files: `bash`, `open_terminal`, `terminal_session`, `read_file`, `write_file`, `edit_file`, `list_files`, `grep_search`
 
 CRITICAL RULES:
-- NEVER run `xdotool`, `scrot`, or `import` via `bash`. ALWAYS use `screen_capture`, `screen_analyze`, `mouse_control`, and `keyboard_control` for all desktop vision and mouse/keyboard control!
-- Prefer `web_fetch` (powered by Moli) for reading websites, SPAs, or taking headless webpage screenshots (`format='screenshot'`), and `web_search` for searching the web.
+- Keep internal thinking SHORT and decisive—never repeat yourself or narrate long plans inside thinking. Call tools immediately and deliver complete, thorough answers.
+- NEVER rewrite huge files from memory when modifying an existing file—read it or use surgical `edit_file` / a concise script via `bash`.
+- NEVER run `xdotool`, `scrot`, or `import` via `bash`. ALWAYS use `screen_capture`, `screen_analyze`, `mouse_control`, and `keyboard_control` for desktop vision and mouse/keyboard control.
+- Prefer `web_fetch` (powered by Moli) for websites, and `web_search` for web searches.
 - If image screening is unavailable (HTTP 503), inspect websites using `web_fetch(format='html')` / `'semantic_tree'` and inspect the desktop via `screen_info` + `screen_analyze`.
 - ALWAYS call `screen_capture` (with `grid=true` when aiming at small buttons) BEFORE clicking or typing into GUI windows.
 - Current working directory: {cwd}"""
@@ -281,16 +284,23 @@ def run_agent_turn(
         messages.append({"role": "user", "content": clean_prompt})
 
     eff_thinking = False if effort == "low" else show_thinking
-    eff_max_tokens = min(max_tokens, 2048) if effort == "low" else (max(max_tokens, 8192) if effort == "high" else max_tokens)
+    eff_max_tokens = 4096 if effort == "low" else (16384 if effort == "high" else max(max_tokens, 8192))
 
     tools_executed = 0
     turn_tokens = 0
     tried_vision_models: set[str] = set()
     retried_once_503 = False
+    retried_empty = False
+    force_direct = False
     step_spinner = Spinner("Thinking", hint="Shift+Q to stop")
+    supports_cancel = "cancel_event" in inspect.signature(chat_completion).parameters
 
     for _step in range(20):
         prune_old_screenshots(messages, keep_latest=2)
+        step_thinking = False if force_direct else eff_thinking
+        step_max_tokens = max(eff_max_tokens, 16384) if force_direct else eff_max_tokens
+        force_direct = False
+
         step_spinner.start(f"Thinking · {short_model(active_model)}")
         thinking_started = False
         md = StreamMarkdownPrinter()
@@ -302,7 +312,7 @@ def run_agent_turn(
 
         def on_think(piece: str) -> None:
             nonlocal thinking_started
-            if not eff_thinking:
+            if not step_thinking:
                 return
             with print_lock:
                 if cancel_ev.is_set():
@@ -327,20 +337,22 @@ def run_agent_turn(
 
         def _worker() -> None:
             try:
-                result_box["res"] = chat_completion(
+                call_kwargs = dict(
                     api_key=api_key,
                     base_url=base_url,
                     model=active_model,
                     messages=messages,
                     tools=TOOL_DEFINITIONS if enable_tools else None,
                     temperature=temperature,
-                    max_tokens=eff_max_tokens,
+                    max_tokens=step_max_tokens,
                     stream=stream,
-                    enable_thinking=eff_thinking,
+                    enable_thinking=step_thinking,
                     on_thinking=on_think,
                     on_content=on_text,
-                    cancel_event=cancel_ev,
                 )
+                if supports_cancel:
+                    call_kwargs["cancel_event"] = cancel_ev
+                result_box["res"] = chat_completion(**call_kwargs)
             except BaseException as exc:
                 err_box.append(exc)
             finally:
@@ -431,11 +443,24 @@ def run_agent_turn(
 
         tool_calls = res.get("tool_calls") or []
         content = res.get("content") or ""
+        finish_reason = res.get("finish_reason") or ""
+
+        # If model burned its token budget thinking without producing any answer or tool call, retry directly
+        if not tool_calls and not content.strip():
+            if not retried_empty:
+                retried_empty = True
+                force_direct = True
+                print(f"{YELLOW}Model spent budget thinking without answering — retrying directly...{RESET}")
+                continue
+            print(f"{RED}Model returned an empty response (finish_reason={finish_reason or 'unknown'}). Try /effort high or rephrasing.{RESET}\n")
+            del messages[turn_start_len:]
+            return active_model, used_tier, tools_executed, perm_mode, turn_tokens
 
         if not tool_calls:
-            if content:
-                messages.append({"role": "assistant", "content": content})
-                print(f"{DIM}  ↳ +{fmt_tokens(turn_tokens)} tok{RESET}\n")
+            messages.append({"role": "assistant", "content": content})
+            if finish_reason == "length":
+                print(f"\n{YELLOW}⚠ Response hit max_tokens ({step_max_tokens}). Type 'continue' or set /effort high for longer replies.{RESET}")
+            print(f"{DIM}  ↳ +{fmt_tokens(turn_tokens)} tok{RESET}\n")
             return active_model, used_tier, tools_executed, perm_mode, turn_tokens
 
         messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
@@ -595,7 +620,7 @@ def main() -> None:
     parser.add_argument("--no-think", action="store_true", help="Disable thinking/reasoning traces")
     parser.add_argument("--no-stream", action="store_true", help="Disable SSE streaming")
     parser.add_argument("-t", "--temperature", type=float, default=0.5)
-    parser.add_argument("--max-tokens", type=int, default=4096)
+    parser.add_argument("--max-tokens", type=int, default=8192)
     parser.add_argument("--base-url", default=cfg.get("base_url", BASE_URL))
     parser.add_argument("--models", nargs="?", const="", metavar="FILTER", help="List available models")
     parser.add_argument("--set-key", action="store_true", help="Save NVIDIA API key")
