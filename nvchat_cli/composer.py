@@ -27,7 +27,7 @@ SLASH_COMMANDS = [
     ("/router", "Set routing mode: auto | fast | smart | vision | heavy | manual"),
     ("/effort", "Set thinking/routing effort: low | medium | high"),
     ("/status", "Show active router, model, effort, cwd & token counters"),
-    ("/doctor", "Check PyAutoGUI, pynput, OpenCV & system package status"),
+    ("/doctor", "Check PyAutoGUI, pynput, OpenCV, Moli & system package status"),
     ("/sessions", "List auto-saved conversations"),
     ("/resume", "Resume last or numbered saved conversation"),
     ("/model", "Switch active model manually"),
