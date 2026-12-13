@@ -27,7 +27,7 @@ def run_update(force: bool = False) -> tuple[bool, str]:
     Returns (was_updated, message).
     """
     if not shutil.which("git"):
-        msg = "git is not installed. Run: sudo apt install -y git"
+        msg = "git is not installed. Please install git first."
         print(f"{RED}{msg}{RESET}")
         return False, msg
 
@@ -56,7 +56,7 @@ def run_update(force: bool = False) -> tuple[bool, str]:
             return False, err
         print(f"{DIM}Stashed local changes before updating.{RESET}")
 
-    spinner = Spinner("Checking GitHub for updates")
+    spinner = Spinner("Checking GitHub for updates", hint="")
     spinner.start()
     fetch = _git(["fetch", "origin"], timeout=45)
     spinner.stop()
