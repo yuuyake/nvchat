@@ -63,7 +63,7 @@ def chat_completion(
     messages: list[dict],
     tools: list[dict] | None = None,
     temperature: float = 0.5,
-    max_tokens: int = 4096,
+    max_tokens: int = 8192,
     stream: bool = True,
     enable_thinking: bool = True,
     on_thinking: Callable[[str], None] | None = None,
@@ -74,7 +74,7 @@ def chat_completion(
 ) -> dict:
     """
     Calls OpenAI-compatible NVIDIA NIM /chat/completions endpoint.
-    Returns {"content": str, "reasoning": str, "tool_calls": list[dict], "usage": dict, "cancelled": bool}.
+    Returns {"content": str, "reasoning": str, "tool_calls": list[dict], "usage": dict, "finish_reason": str, "cancelled": bool}.
     """
     url = f"{base_url.rstrip('/')}/chat/completions"
     payload: dict = {
@@ -114,9 +114,11 @@ def chat_completion(
             raise RuntimeError(f"Network error: {e.reason}") from e
 
         if cancel_event and cancel_event.is_set():
-            return {"content": "", "reasoning": "", "tool_calls": [], "usage": {}, "cancelled": True}
+            return {"content": "", "reasoning": "", "tool_calls": [], "usage": {}, "finish_reason": "cancelled", "cancelled": True}
 
-        msg = data.get("choices", [{}])[0].get("message", {})
+        choice0 = data.get("choices", [{}])[0]
+        msg = choice0.get("message", {})
+        finish_reason = choice0.get("finish_reason") or ""
         reasoning = msg.get("reasoning_content") or ""
         content = msg.get("content") or ""
         tool_calls = msg.get("tool_calls") or []
@@ -130,12 +132,20 @@ def chat_completion(
             on_thinking(reasoning)
         if content and on_content:
             on_content(content)
-        return {"content": content, "reasoning": reasoning, "tool_calls": tool_calls, "usage": usage, "cancelled": False}
+        return {
+            "content": content,
+            "reasoning": reasoning,
+            "tool_calls": tool_calls,
+            "usage": usage,
+            "finish_reason": finish_reason,
+            "cancelled": False,
+        }
 
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
     tc_acc: dict[int, dict] = {}
     usage_data: dict = {}
+    finish_reason = ""
     was_cancelled = False
 
     try:
@@ -161,6 +171,8 @@ def chat_completion(
                 choices = chunk.get("choices")
                 if not choices:
                     continue
+                if choices[0].get("finish_reason"):
+                    finish_reason = choices[0]["finish_reason"]
                 delta = choices[0].get("delta") or {}
 
                 r_piece = delta.get("reasoning_content")
@@ -231,5 +243,7 @@ def chat_completion(
         "reasoning": full_reasoning,
         "tool_calls": ordered_calls,
         "usage": usage_data,
+        "finish_reason": finish_reason,
         "cancelled": was_cancelled,
     }
+    
