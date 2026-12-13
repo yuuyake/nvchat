@@ -4,7 +4,6 @@ import termios
 import tty
 from pathlib import Path
 
-from .tools import IGNORE_DIRS
 from .ui import (
     BG_SEL,
     BOLD,
@@ -21,6 +20,8 @@ from .ui import (
     strip_ansi,
 )
 from .usage import fmt_tokens
+
+IGNORE_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".mypy_cache"}
 
 SLASH_COMMANDS = [
     ("/stats", "Show NVIDIA green token heatmap & peak Day/Week/Month/Year"),
