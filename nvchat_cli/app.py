@@ -4,6 +4,7 @@ import os
 import platform
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -27,6 +28,7 @@ from .ui import (
     RED,
     RESET,
     YELLOW,
+    CancelKeyWatcher,
     Spinner,
     StreamMarkdownPrinter,
     ask_permission,
@@ -48,12 +50,9 @@ EDIT_TOOLS = {"write_file", "edit_file"}
 PERM_MODES = ("guard", "auto-edits", "auto")
 
 VISION_FALLBACK_CANDIDATES = [
-    "nvidia/nemotron-nano-12b-v2-vl",
-    "meta/llama-4-maverick-17b-128e-instruct",
-    "meta/llama-4-scout-17b-16e-instruct",
-    "google/gemma-3-27b-it",
-    "qwen/qwen3.5-397b-a17b",
-    "mistralai/mistral-medium-3-instruct",
+    "mistralai/mistral-large-4-1t-a52b",
+    "google/gemma-3-12b-it",
+    "google/gemma-3-4b-it",
 ]
 
 AGENT_SYSTEM_PROMPT = """You are nvchat, an agentic desktop & coding AI running on the user's {os_name} system.
@@ -110,7 +109,7 @@ def print_help() -> None:
   {NV_MINT}@<filepath>{RESET}                            Attach a local file directly into prompt
   {NV_MINT}@url:<https://...>{RESET}                     Fetch & attach webpage text (via Moli) into prompt
 
-{DIM}Press Shift+Tab at the prompt to cycle: guard -> auto-edits -> auto mode on.{RESET}
+{DIM}Shortcuts: Shift+Tab cycles guard -> auto-edits -> auto mode | Shift+Q stops AI thinking/streaming.{RESET}
 """
     )
 
@@ -248,7 +247,7 @@ def run_agent_turn(
     for n in at_notes:
         print(f"{DIM}  📎 {n}{RESET}")
 
-    spinner = Spinner("Routing")
+    spinner = Spinner("Routing", hint="")
     spinner.start()
     decision = router.route(
         user_prompt,
@@ -288,54 +287,102 @@ def run_agent_turn(
     turn_tokens = 0
     tried_vision_models: set[str] = set()
     retried_once_503 = False
+    step_spinner = Spinner("Thinking", hint="Shift+Q to stop")
 
     for _step in range(20):
         prune_old_screenshots(messages, keep_latest=2)
-        spinner.start(f"Thinking · {short_model(active_model)}")
+        step_spinner.start(f"Thinking · {short_model(active_model)}")
         thinking_started = False
         md = StreamMarkdownPrinter()
+        print_lock = threading.Lock()
+        cancel_ev = threading.Event()
+        result_box: dict = {}
+        err_box: list[BaseException] = []
+        done_ev = threading.Event()
 
         def on_think(piece: str) -> None:
             nonlocal thinking_started
             if not eff_thinking:
                 return
-            spinner.stop()
-            if not thinking_started:
-                print(f"{GRAY}╭─ 💭 Thinking ─────────────────────────────────{RESET}")
-                thinking_started = True
-            sys.stdout.write(f"{DIM}{piece}{RESET}")
-            sys.stdout.flush()
+            with print_lock:
+                if cancel_ev.is_set():
+                    return
+                step_spinner.stop()
+                if not thinking_started:
+                    print(f"{GRAY}╭─ 💭 Thinking (Shift+Q to stop) ───────────────{RESET}")
+                    thinking_started = True
+                sys.stdout.write(f"{DIM}{piece}{RESET}")
+                sys.stdout.flush()
 
         def on_text(piece: str) -> None:
             nonlocal thinking_started
-            spinner.stop()
-            if thinking_started:
-                print(f"\n{GRAY}╰───────────────────────────────────────────────{RESET}\n")
-                thinking_started = False
-            md.feed(piece)
+            with print_lock:
+                if cancel_ev.is_set():
+                    return
+                step_spinner.stop()
+                if thinking_started:
+                    print(f"\n{GRAY}╰───────────────────────────────────────────────{RESET}\n")
+                    thinking_started = False
+                md.feed(piece)
 
+        def _worker() -> None:
+            try:
+                result_box["res"] = chat_completion(
+                    api_key=api_key,
+                    base_url=base_url,
+                    model=active_model,
+                    messages=messages,
+                    tools=TOOL_DEFINITIONS if enable_tools else None,
+                    temperature=temperature,
+                    max_tokens=eff_max_tokens,
+                    stream=stream,
+                    enable_thinking=eff_thinking,
+                    on_thinking=on_think,
+                    on_content=on_text,
+                    cancel_event=cancel_ev,
+                )
+            except BaseException as exc:
+                err_box.append(exc)
+            finally:
+                done_ev.set()
+
+        worker_thread = threading.Thread(target=_worker, daemon=True)
         try:
-            res = chat_completion(
-                api_key=api_key,
-                base_url=base_url,
-                model=active_model,
-                messages=messages,
-                tools=TOOL_DEFINITIONS if enable_tools else None,
-                temperature=temperature,
-                max_tokens=eff_max_tokens,
-                stream=stream,
-                enable_thinking=eff_thinking,
-                on_thinking=on_think,
-                on_content=on_text,
-            )
-        except RuntimeError as e:
-            spinner.stop()
-            if thinking_started:
-                print(f"\n{GRAY}╰───────────────────────────────────────────────{RESET}")
-            err_msg = str(e)
+            with CancelKeyWatcher(cancel_ev):
+                worker_thread.start()
+                while not done_ev.is_set():
+                    if cancel_ev.is_set():
+                        break
+                    done_ev.wait(timeout=0.05)
+        except KeyboardInterrupt:
+            cancel_ev.set()
+            with print_lock:
+                step_spinner.stop()
+                if thinking_started:
+                    print(f"\n{GRAY}╰───────────────────────────────────────────────{RESET}")
+                md.finish()
+                print(f"\n{YELLOW}[Interrupted]{RESET}\n")
+            del messages[turn_start_len:]
+            return active_model, used_tier, tools_executed, perm_mode, turn_tokens
+
+        if cancel_ev.is_set():
+            with print_lock:
+                step_spinner.stop()
+                if thinking_started:
+                    print(f"\n{GRAY}╰───────────────────────────────────────────────{RESET}")
+                md.finish()
+                print(f"\n{YELLOW}◆ Stopped by user (Shift+Q){RESET}\n")
+            del messages[turn_start_len:]
+            return active_model, used_tier, tools_executed, perm_mode, turn_tokens
+
+        if err_box:
+            with print_lock:
+                step_spinner.stop()
+                if thinking_started:
+                    print(f"\n{GRAY}╰───────────────────────────────────────────────{RESET}")
+            err_msg = str(err_box[0])
             low_err = err_msg.lower()
 
-            # Handle transient 503/502/504/safety-screening outages
             if any(code in low_err for code in ("http 503", "http 502", "http 504", "safety screening")):
                 if _has_active_images(messages):
                     tried_vision_models.add(active_model)
@@ -366,17 +413,13 @@ def run_agent_turn(
             print(f"{RED}Error:{RESET} {err_msg}")
             del messages[turn_start_len:]
             return active_model, used_tier, tools_executed, perm_mode, turn_tokens
-        except KeyboardInterrupt:
-            spinner.stop()
-            print(f"\n{YELLOW}[Interrupted]{RESET}")
-            md.finish()
-            del messages[turn_start_len:]
-            return active_model, used_tier, tools_executed, perm_mode, turn_tokens
 
-        spinner.stop()
-        if thinking_started:
-            print(f"\n{GRAY}╰───────────────────────────────────────────────{RESET}\n")
-        md.finish()
+        res = result_box["res"]
+        with print_lock:
+            step_spinner.stop()
+            if thinking_started:
+                print(f"\n{GRAY}╰───────────────────────────────────────────────{RESET}\n")
+            md.finish()
 
         usage = res.get("usage") or {}
         p_tok = int(usage.get("prompt_tokens", 0))
@@ -502,7 +545,7 @@ def compact_history(api_key: str, base_url: str, router: SmartRouter, messages: 
     tail = messages[-2:]
     middle = messages[1:-2]
     text_dump = "\n".join(f"{m.get('role')}: {str(m.get('content', ''))[:500]}" for m in middle)
-    spinner = Spinner("Compacting conversation")
+    spinner = Spinner("Compacting conversation", hint="")
     spinner.start()
     try:
         res = chat_completion(
@@ -558,6 +601,9 @@ def main() -> None:
     parser.add_argument("--set-key", action="store_true", help="Save NVIDIA API key")
     parser.add_argument("--set-model", metavar="MODEL_ID", help="Set default manual model")
     args = parser.parse_args()
+
+    if args.model in tiers:
+        args.model = tiers[args.model]
 
     if args.update:
         run_update(force=args.force)
