@@ -27,6 +27,8 @@ READ_ONLY_TOOLS = {
     "web_fetch",
     "screen_info",
     "screen_analyze",
+    "screen_ocr",
+    "system_info",
 }
 
 KEYSYM_ALIASES = {
@@ -80,6 +82,30 @@ def _get_cv2():
         return cv2, np
     except Exception:
         return None, None
+
+
+def _get_mss():
+    try:
+        import mss
+        return mss
+    except Exception:
+        return None
+
+
+def _get_pyperclip():
+    try:
+        import pyperclip
+        return pyperclip
+    except Exception:
+        return None
+
+
+def _get_psutil():
+    try:
+        import psutil
+        return psutil
+    except Exception:
+        return None
 
 
 def _normalize_hotkey_xdotool(combo: str) -> str:
@@ -248,7 +274,7 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "screen_info",
-            "description": "Get desktop resolution, current cursor (x, y) position, active window title, open windows list, and active GUI/browser backends.",
+            "description": "Get desktop resolution, current cursor (x, y) position, active window title, open windows list, and active GUI/OCR/browser backends.",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -256,13 +282,28 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "screen_capture",
-            "description": "Capture a desktop screenshot. Supports optional OpenCV coordinate grid overlay and region cropping/zooming.",
+            "description": "Fast desktop screenshot via mss. Supports optional OpenCV coordinate grid overlay and region cropping/zooming.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "active_window_only": {"type": "boolean"},
                     "grid": {"type": "boolean", "description": "Overlay labeled 200px coordinate grid via OpenCV."},
                     "region": {"type": "array", "items": {"type": "integer"}, "description": "[x, y, width, height] region to zoom/crop."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "screen_ocr",
+            "description": "Locally read all visible text on the screen using RapidOCR and return every text line with exact clickable center (x, y) pixel coordinates. Works even without VLM image APIs.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Optional substring to filter/highlight matching UI text."},
+                    "region": {"type": "array", "items": {"type": "integer"}, "description": "Optional [x, y, width, height] crop region."},
+                    "min_score": {"type": "number", "description": "Confidence threshold 0.0-1.0 (default 0.5)."},
                 },
             },
         },
@@ -321,6 +362,35 @@ TOOL_DEFINITIONS = [
                     "duration": {"type": "number"},
                 },
                 "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "clipboard",
+            "description": "Read or write the system clipboard using pyperclip, or paste text directly into the active window.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["read", "write", "paste"]},
+                    "text": {"type": "string", "description": "Text to copy or paste (for write/paste)."},
+                    "terminal_paste": {"type": "boolean", "description": "Use Ctrl+Shift+V instead of Ctrl+V when pasting into a terminal."},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "system_info",
+            "description": "Get live laptop/desktop telemetry via psutil: battery %, charging status, CPU %, RAM, disk usage, temperatures, and top processes.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "top_processes": {"type": "integer", "description": "Number of top processes to list (default 8)."},
+                },
             },
         },
     },
@@ -519,6 +589,7 @@ class ToolExecutor:
         self._bg_procs: dict[str, dict] = {}
         self._moli_proc: subprocess.Popen | None = None
         self._moli_port: int = 9222
+        self._ocr_engine = None
         self.pending_image: dict | None = None
         self.prev_screen_path: Path | None = None
         self.last_screen_path: Path | None = None
@@ -541,9 +612,17 @@ class ToolExecutor:
 
     def _desktop_metrics(self) -> dict:
         info = {"resolution": "unknown", "cursor": "unknown", "active_window": "unknown", "windows": ""}
+        mss_mod = _get_mss()
+        if mss_mod:
+            try:
+                with mss_mod.mss() as sct:
+                    mon = sct.monitors[0]
+                    info["resolution"] = f"{mon['width']}x{mon['height']}"
+            except Exception:
+                pass
         pag = _get_pyautogui()
         pynput_mouse, _ = _get_pynput()
-        if pag:
+        if info["resolution"] == "unknown" and pag:
             try:
                 sz = pag.size()
                 info["resolution"] = f"{sz.width}x{sz.height}"
@@ -575,12 +654,34 @@ class ToolExecutor:
                 info["windows"] = wl.stdout.strip()
         return info
 
+    def _capture_mss_bgr(self):
+        mss_mod = _get_mss()
+        cv2, np = _get_cv2()
+        if mss_mod is None or np is None:
+            return None
+        try:
+            with mss_mod.mss() as sct:
+                mon = sct.monitors[0]
+                shot = sct.grab(mon)
+                frame = np.array(shot)[:, :, :3].copy()
+                return frame
+        except Exception:
+            return None
+
     def _capture_raw_screen(self, active_only: bool = False) -> Path | None:
         ts = time.strftime("%Y%m%d_%H%M%S")
         jpg_path = SCREENS_DIR / f"screen_{ts}.jpg"
         png_path = SCREENS_DIR / f"screen_{ts}.png"
 
+        # Fast ~25ms capture via mss + OpenCV
         if not active_only:
+            cv2, _np = _get_cv2()
+            frame = self._capture_mss_bgr()
+            if frame is not None and cv2 is not None:
+                cv2.imwrite(str(jpg_path), frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+                if jpg_path.exists():
+                    return jpg_path
+
             pag = _get_pyautogui()
             if pag:
                 try:
@@ -629,13 +730,21 @@ class ToolExecutor:
         pag = _get_pyautogui() is not None
         pm, _ = _get_pynput()
         cv2, _ = _get_cv2()
+        mss_ok = _get_mss() is not None
+        ocr_ok = False
+        try:
+            import importlib.util
+            ocr_ok = importlib.util.find_spec("rapidocr_onnxruntime") is not None
+        except Exception:
+            pass
         moli = find_moli_bin()
         backends = [
+            f"mss={'yes' if mss_ok else 'no'}",
+            f"RapidOCR={'yes' if ocr_ok else 'no'}",
             f"PyAutoGUI={'yes' if pag else 'no'}",
             f"pynput={'yes' if pm else 'no'}",
             f"OpenCV={'yes' if cv2 else 'no'}",
             f"Moli={'yes' if moli else 'no'}",
-            f"xdotool={'yes' if shutil.which('xdotool') else 'no'}",
         ]
         out = (
             f"Resolution: {m['resolution']}\n"
@@ -654,7 +763,7 @@ class ToolExecutor:
 
         raw_path = self._capture_raw_screen(active_only=active_only)
         if raw_path is None:
-            return False, "No screenshot tool found", "Run 'nvchat --check' to install screenshot tools."
+            return False, "No screenshot tool found", "Run 'nvchat --check' to install mss/screenshot tools."
 
         if self.last_screen_path and self.last_screen_path.exists():
             self.prev_screen_path = self.last_screen_path
@@ -709,16 +818,79 @@ class ToolExecutor:
         )
         return True, summary, detail
 
+    def _tool_screen_ocr(self, args: dict) -> tuple[bool, str, str]:
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+        except Exception:
+            return False, "RapidOCR not installed", "Run 'nvchat --check' to install rapidocr-onnxruntime."
+
+        if self._ocr_engine is None:
+            self._ocr_engine = RapidOCR()
+
+        query = (args.get("query") or "").strip().lower()
+        region = args.get("region")
+        min_score = float(args.get("min_score", 0.5))
+
+        cv2, _np = _get_cv2()
+        img = self._capture_mss_bgr()
+        if img is None:
+            raw_path = self._capture_raw_screen(active_only=False)
+            if raw_path is None:
+                return False, "Screenshot failed", "Could not capture screen for OCR."
+            if cv2 is not None:
+                img = cv2.imread(str(raw_path))
+            else:
+                img = str(raw_path)
+
+        ox, oy = 0, 0
+        if isinstance(region, list) and len(region) == 4 and not isinstance(img, str):
+            ih, iw = img.shape[:2]
+            rx, ry, rw, rh = [int(v) for v in region]
+            x1, y1 = max(0, rx), max(0, ry)
+            x2, y2 = min(iw, x1 + max(10, rw)), min(ih, y1 + max(10, rh))
+            if x2 > x1 and y2 > y1:
+                img = img[y1:y2, x1:x2]
+                ox, oy = x1, y1
+
+        t0 = time.monotonic()
+        result, _elapse = self._ocr_engine(img)
+        dt = time.monotonic() - t0
+        if not result:
+            return True, f"0 text blocks ({dt:.2f}s)", "No text detected on screen."
+
+        items = []
+        for box, text, score in result:
+            sc = float(score)
+            if sc < min_score:
+                continue
+            cx = ox + int(sum(pt[0] for pt in box) / 4)
+            cy = oy + int(sum(pt[1] for pt in box) / 4)
+            if query and query not in text.lower():
+                continue
+            items.append((cy, cx, sc, text))
+
+        items.sort()
+        if not items:
+            return True, f"0 matches for '{query}' ({dt:.2f}s)", f"OCR scanned screen in {dt:.2f}s; no text matched '{query}'."
+
+        lines = [f"[x={cx}, y={cy}] ({sc:.2f}) {txt}" for cy, cx, sc, txt in items[:150]]
+        if len(items) > 150:
+            lines.append(f"...(+{len(items) - 150} more lines)")
+        return True, f"{len(items)} text blocks ({dt:.2f}s)", "\n".join(lines)
+
     def _tool_screen_analyze(self, args: dict) -> tuple[bool, str, str]:
         cv2, np = _get_cv2()
         if cv2 is None:
             return False, "OpenCV not installed", "Run 'nvchat --check' to install opencv-python-headless."
 
         action = args["action"]
-        cur_path = self._capture_raw_screen(active_only=False)
-        if cur_path is None:
-            return False, "Screenshot failed", "Could not capture screen."
-        cur_img = cv2.imread(str(cur_path))
+        cur_img = self._capture_mss_bgr()
+        cur_path = None
+        if cur_img is None:
+            cur_path = self._capture_raw_screen(active_only=False)
+            if cur_path is None:
+                return False, "Screenshot failed", "Could not capture screen."
+            cur_img = cv2.imread(str(cur_path))
         if cur_img is None:
             return False, "Read failed", "OpenCV could not read screenshot."
 
@@ -739,6 +911,10 @@ class ToolExecutor:
                 f"match={max_v:.3f} @ ({cx},{cy})",
                 f"Template match confidence={max_v:.3f} (threshold={thresh}). Box=({max_loc[0]}, {max_loc[1]}, {tw}, {th}), center=({cx}, {cy}).",
             )
+
+        if cur_path is None:
+            cur_path = SCREENS_DIR / "last_analyze.jpg"
+            cv2.imwrite(str(cur_path), cur_img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
 
         if action == "diff":
             if not self.last_screen_path or not self.last_screen_path.exists():
@@ -781,6 +957,95 @@ class ToolExecutor:
             return True, f"Detected {len(candidates)} UI boxes", "\n".join(lines) or "No UI boxes detected."
 
         return False, f"Unknown action: {action}", "Invalid screen_analyze action."
+
+    def _tool_clipboard(self, args: dict) -> tuple[bool, str, str]:
+        pyperclip = _get_pyperclip()
+        if pyperclip is None:
+            return False, "pyperclip not installed", "Run 'nvchat --check' to install pyperclip + xclip."
+
+        action = args["action"]
+        if action == "read":
+            txt = pyperclip.paste() or ""
+            return True, f"Read {len(txt)} chars", txt[:12000] or "(clipboard empty)"
+
+        text = args.get("text", "")
+        if action == "write":
+            pyperclip.copy(text)
+            return True, f"Copied {len(text)} chars", f"Copied {len(text)} characters to clipboard."
+
+        if action == "paste":
+            pyperclip.copy(text)
+            time.sleep(0.05)
+            term_paste = bool(args.get("terminal_paste", False))
+            _, pynput_kb = _get_pynput()
+            pag = _get_pyautogui()
+            if pynput_kb is not None:
+                ctrl = pynput_kb.Controller()
+                mod_key = pynput_kb.Key.cmd if sys.platform == "darwin" else pynput_kb.Key.ctrl
+                ctrl.press(mod_key)
+                if term_paste:
+                    ctrl.press(pynput_kb.Key.shift)
+                ctrl.press("v")
+                ctrl.release("v")
+                if term_paste:
+                    ctrl.release(pynput_kb.Key.shift)
+                ctrl.release(mod_key)
+                return True, f"Pasted {len(text)} chars", f"Copied and pasted {len(text)} characters."
+            if pag is not None:
+                if term_paste:
+                    pag.hotkey("ctrl", "shift", "v")
+                else:
+                    pag.hotkey("command" if sys.platform == "darwin" else "ctrl", "v")
+                return True, f"Pasted {len(text)} chars", f"Copied and pasted {len(text)} characters."
+            return False, "No paste hotkey backend", "Copied to clipboard, but neither pynput nor PyAutoGUI could send paste hotkey."
+
+        return False, f"Unknown clipboard action: {action}", "Invalid clipboard action."
+
+    def _tool_system_info(self, args: dict) -> tuple[bool, str, str]:
+        psutil = _get_psutil()
+        if psutil is None:
+            return False, "psutil not installed", "Run 'nvchat --check' to install psutil."
+
+        cpu_pct = psutil.cpu_percent(interval=0.2)
+        mem = psutil.virtual_memory()
+        disk = psutil.disk_usage(str(self.cwd))
+        lines = [
+            f"CPU: {cpu_pct:.1f}% ({psutil.cpu_count(logical=True)} cores)",
+            f"RAM: {mem.used / (1024**3):.1f} / {mem.total / (1024**3):.1f} GB ({mem.percent:.0f}%)",
+            f"Disk ({self.cwd}): {disk.used / (1024**3):.1f} / {disk.total / (1024**3):.1f} GB ({disk.percent:.0f}%)",
+        ]
+
+        bat = psutil.sensors_battery()
+        if bat is not None:
+            plug = "AC plugged" if bat.power_plugged else "on battery"
+            mins = f", {bat.secsleft // 60}m left" if (not bat.power_plugged and bat.secsleft > 0) else ""
+            lines.append(f"Battery: {bat.percent:.0f}% ({plug}{mins})")
+
+        if hasattr(psutil, "sensors_temperatures"):
+            temps = psutil.sensors_temperatures() or {}
+            t_parts = []
+            for chip, entries in temps.items():
+                if entries:
+                    t_parts.append(f"{chip}:{entries[0].current:.0f}C")
+            if t_parts:
+                lines.append("Temps: " + ", ".join(t_parts[:4]))
+
+        top_n = max(1, min(int(args.get("top_processes", 8)), 20))
+        procs = []
+        for p in psutil.process_iter(["pid", "name", "cpu_percent", "memory_percent"]):
+            try:
+                info = p.info
+                procs.append((info.get("memory_percent") or 0.0, info.get("cpu_percent") or 0.0, info.get("pid"), info.get("name")))
+            except Exception:
+                continue
+        procs.sort(reverse=True)
+        lines.append("\nTop processes (RAM% / CPU%):")
+        for mp, cp, pid, pname in procs[:top_n]:
+            lines.append(f"  pid {pid:<6} {str(pname)[:24]:<24} RAM:{mp:4.1f}% CPU:{cp:4.1f}%")
+
+        bat_str = f" · Bat {bat.percent:.0f}%" if bat is not None else ""
+        summary = f"CPU {cpu_pct:.0f}% · RAM {mem.percent:.0f}%{bat_str}"
+        return True, summary, "\n".join(lines)
 
     def _tool_mouse_control(self, args: dict) -> tuple[bool, str, str]:
         action = args["action"]
