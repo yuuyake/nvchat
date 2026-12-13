@@ -1,4 +1,5 @@
 import json
+import threading
 import urllib.error
 import urllib.request
 from typing import Callable
@@ -8,7 +9,7 @@ def fetch_models(api_key: str, base_url: str, search: str = "") -> list[str]:
     url = f"{base_url.rstrip('/')}/models"
     headers = {
         "Accept": "application/json",
-        "User-Agent": "nvchat-cli/2.1",
+        "User-Agent": "nvchat-cli/2.2",
     }
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -68,11 +69,12 @@ def chat_completion(
     on_thinking: Callable[[str], None] | None = None,
     on_content: Callable[[str], None] | None = None,
     timeout: int = 180,
+    cancel_event: threading.Event | None = None,
     _include_usage: bool = True,
 ) -> dict:
     """
     Calls OpenAI-compatible NVIDIA NIM /chat/completions endpoint.
-    Returns {"content": str, "reasoning": str, "tool_calls": list[dict], "usage": dict}.
+    Returns {"content": str, "reasoning": str, "tool_calls": list[dict], "usage": dict, "cancelled": bool}.
     """
     url = f"{base_url.rstrip('/')}/chat/completions"
     payload: dict = {
@@ -97,7 +99,7 @@ def chat_completion(
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
             "Accept": "text/event-stream" if stream else "application/json",
-            "User-Agent": "nvchat-cli/2.1",
+            "User-Agent": "nvchat-cli/2.2",
         },
         method="POST",
     )
@@ -110,6 +112,9 @@ def chat_completion(
             raise RuntimeError(_format_http_error(e)) from e
         except urllib.error.URLError as e:
             raise RuntimeError(f"Network error: {e.reason}") from e
+
+        if cancel_event and cancel_event.is_set():
+            return {"content": "", "reasoning": "", "tool_calls": [], "usage": {}, "cancelled": True}
 
         msg = data.get("choices", [{}])[0].get("message", {})
         reasoning = msg.get("reasoning_content") or ""
@@ -125,16 +130,20 @@ def chat_completion(
             on_thinking(reasoning)
         if content and on_content:
             on_content(content)
-        return {"content": content, "reasoning": reasoning, "tool_calls": tool_calls, "usage": usage}
+        return {"content": content, "reasoning": reasoning, "tool_calls": tool_calls, "usage": usage, "cancelled": False}
 
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
     tc_acc: dict[int, dict] = {}
     usage_data: dict = {}
+    was_cancelled = False
 
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             for raw_line in resp:
+                if cancel_event and cancel_event.is_set():
+                    was_cancelled = True
+                    break
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line or line.startswith(":") or not line.startswith("data:"):
                     continue
@@ -157,13 +166,13 @@ def chat_completion(
                 r_piece = delta.get("reasoning_content")
                 if r_piece:
                     reasoning_parts.append(r_piece)
-                    if on_thinking:
+                    if on_thinking and not (cancel_event and cancel_event.is_set()):
                         on_thinking(r_piece)
 
                 c_piece = delta.get("content")
                 if c_piece:
                     content_parts.append(c_piece)
-                    if on_content:
+                    if on_content and not (cancel_event and cancel_event.is_set()):
                         on_content(c_piece)
 
                 tc_deltas = delta.get("tool_calls")
@@ -200,6 +209,7 @@ def chat_completion(
                 on_thinking=on_thinking,
                 on_content=on_content,
                 timeout=timeout,
+                cancel_event=cancel_event,
                 _include_usage=False,
             )
         raise RuntimeError(err_str) from e
@@ -221,5 +231,5 @@ def chat_completion(
         "reasoning": full_reasoning,
         "tool_calls": ordered_calls,
         "usage": usage_data,
+        "cancelled": was_cancelled,
     }
-    
