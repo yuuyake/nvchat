@@ -2,3 +2,7 @@ pyautogui
 pynput
 opencv-python-headless
 pillow
+mss
+rapidocr-onnxruntime
+pyperclip
+psutil
