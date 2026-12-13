@@ -21,6 +21,10 @@ PY_MODULE_TO_PIP = {
     "pynput": "pynput",
     "cv2": "opencv-python-headless",
     "PIL": "pillow",
+    "mss": "mss",
+    "rapidocr_onnxruntime": "rapidocr-onnxruntime",
+    "pyperclip": "pyperclip",
+    "psutil": "psutil",
 }
 
 
@@ -50,10 +54,10 @@ def _detect_pkg_manager() -> str:
 
 def _pkg_name_for(pm: str, logical: str) -> str:
     table = {
-        "apt-get": {"curl": "curl", "tk": "python3-tk", "venv": "python3-venv", "xdotool": "xdotool", "scrot": "scrot", "wmctrl": "wmctrl", "tmux": "tmux"},
-        "dnf": {"curl": "curl", "tk": "python3-tkinter", "venv": "python3", "xdotool": "xdotool", "scrot": "scrot", "wmctrl": "wmctrl", "tmux": "tmux"},
-        "pacman": {"curl": "curl", "tk": "tk", "venv": "python", "xdotool": "xdotool", "scrot": "scrot", "wmctrl": "wmctrl", "tmux": "tmux"},
-        "zypper": {"curl": "curl", "tk": "python3-tk", "venv": "python3", "xdotool": "xdotool", "scrot": "scrot", "wmctrl": "wmctrl", "tmux": "tmux"},
+        "apt-get": {"curl": "curl", "tk": "python3-tk", "venv": "python3-venv", "xdotool": "xdotool", "scrot": "scrot", "wmctrl": "wmctrl", "tmux": "tmux", "xclip": "xclip"},
+        "dnf": {"curl": "curl", "tk": "python3-tkinter", "venv": "python3", "xdotool": "xdotool", "scrot": "scrot", "wmctrl": "wmctrl", "tmux": "tmux", "xclip": "xclip"},
+        "pacman": {"curl": "curl", "tk": "tk", "venv": "python", "xdotool": "xdotool", "scrot": "scrot", "wmctrl": "wmctrl", "tmux": "tmux", "xclip": "xclip"},
+        "zypper": {"curl": "curl", "tk": "python3-tk", "venv": "python3", "xdotool": "xdotool", "scrot": "scrot", "wmctrl": "wmctrl", "tmux": "tmux", "xclip": "xclip"},
         "brew": {"curl": "curl", "tk": "python-tk", "tmux": "tmux"},
     }
     return table.get(pm, {}).get(logical, logical)
@@ -103,7 +107,7 @@ def check_missing() -> tuple[list[str], list[str], bool]:
 
     bins = ["curl", "tmux"]
     if sys.platform.startswith("linux"):
-        bins.extend(["xdotool", "scrot", "wmctrl"])
+        bins.extend(["xdotool", "scrot", "wmctrl", "xclip"])
 
     for b in bins:
         if not shutil.which(b):
@@ -222,7 +226,18 @@ def print_doctor_report() -> None:
         "",
     ]
 
-    for mod, label in [("pyautogui", "PyAutoGUI"), ("pynput", "pynput"), ("cv2", "OpenCV"), ("PIL", "Pillow"), ("tkinter", "Tkinter")]:
+    checks = [
+        ("pyautogui", "PyAutoGUI"),
+        ("pynput", "pynput"),
+        ("cv2", "OpenCV"),
+        ("mss", "mss"),
+        ("rapidocr_onnxruntime", "RapidOCR"),
+        ("pyperclip", "pyperclip"),
+        ("psutil", "psutil"),
+        ("PIL", "Pillow"),
+        ("tkinter", "Tkinter"),
+    ]
+    for mod, label in checks:
         ok = importlib.util.find_spec(mod) is not None
         status = f"{NV_GREEN}✓ installed{RESET}" if ok else f"{RED}✗ missing{RESET}"
         rows.append(f"  {GRAY}{label:<12}{RESET}{status}")
@@ -230,7 +245,7 @@ def print_doctor_report() -> None:
     moli_status = f"{NV_GREEN}✓ {moli_ver or moli_bin}{RESET}" if moli_bin else f"{RED}✗ missing{RESET}"
     rows.append(f"  {GRAY}{'Moli':<12}{RESET}{moli_status}")
 
-    bins = ("curl", "tmux", "xdotool", "scrot", "wmctrl") if sys.platform.startswith("linux") else ("curl", "tmux", "screencapture")
+    bins = ("curl", "tmux", "xclip", "xdotool", "scrot", "wmctrl") if sys.platform.startswith("linux") else ("curl", "tmux", "screencapture")
     for b in bins:
         ok = shutil.which(b) is not None
         status = f"{NV_GREEN}✓ installed{RESET}" if ok else f"{RED}✗ missing{RESET}"
@@ -241,6 +256,7 @@ def print_doctor_report() -> None:
         for label, stmt in [
             ("PyAutoGUI GUI", "import pyautogui; pyautogui.size()"),
             ("pynput GUI", "from pynput import mouse, keyboard; mouse.Controller().position"),
+            ("mss Capture", "import mss; mss.mss().monitors"),
             ("OpenCV", "import cv2; cv2.__version__"),
         ]:
             try:
