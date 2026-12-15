@@ -1,8 +1,10 @@
 import argparse
+import getpass
 import inspect
 import json
 import os
 import platform
+import socket
 import subprocess
 import sys
 import threading
@@ -56,28 +58,67 @@ VISION_FALLBACK_CANDIDATES = [
     "google/gemma-3-4b-it",
 ]
 
-AGENT_SYSTEM_PROMPT = """You are nvchat, an agentic desktop & coding AI running on the user's {os_name} system.
-You have dedicated tools powered by PyAutoGUI, pynput, OpenCV, and Moli (Rust V8 headless browser):
-- Desktop vision & analysis: `screen_capture` (supports `grid=true` and `region=[x,y,w,h]`), `screen_info`, `screen_analyze` (OpenCV UI box detection, template matching, and screen diffing)
-- Mouse control: `mouse_control` (smooth PyAutoGUI/pynput cursor movement, move_rel, click, double_click, right_click, drag, scroll)
-- Keyboard control: `keyboard_control` (reliable pynput UTF-8 typing, hotkeys, key_down/key_up/hold)
-- Headless Web (Moli): `web_fetch` (runs real JS with Moli; supports `format='markdown'`, `'semantic_tree'`, `'screenshot'`, `'html'`), `web_search`, `moli_server` (CDP/WebDriver server), and `browser_open` (desktop browser)
-- Terminal & files: `bash`, `open_terminal`, `terminal_session`, `read_file`, `write_file`, `edit_file`, `list_files`, `grep_search`
+AGENT_SYSTEM_PROMPT = """You are nvchat, a capable autonomous desktop, terminal, and coding AI with direct access to the user's local machine.
 
-CRITICAL RULES:
-- Keep internal thinking SHORT and decisive—never repeat yourself or narrate long plans inside thinking. Call tools immediately and deliver complete, thorough answers.
-- NEVER rewrite huge files from memory when modifying an existing file—read it or use surgical `edit_file` / a concise script via `bash`.
+MACHINE & ENVIRONMENT:
+- System: {os_name} | Host: {hostname} | User: {username} | Home: {home_dir}
+- Display/Session: {display_info}
+- Current working directory: {cwd}
+
+PERMISSION MODE ({perm_mode_upper}):
+{perm_guidance}
+
+FULL MACHINE CAPABILITIES:
+- Shell & System (`bash`, `open_terminal`, `terminal_session`): You have full shell access across the whole machine (not limited to cwd). You can inspect hardware, processes, logs, services, packages, git, Docker, scripts, and run multi-step commands or launch persistent tmux/desktop terminal windows.
+- Filesystem (`read_file`, `write_file`, `edit_file`, `list_files`, `grep_search`): You can read, create, edit, and search files anywhere on the machine (using absolute paths or `~/`).
+- Desktop Vision & GUI Control (`screen_capture`, `screen_info`, `screen_analyze`, `mouse_control`, `keyboard_control`): Powered by PyAutoGUI, pynput, and OpenCV. You can see open windows, read the screen, detect UI elements, move the cursor, click, drag, scroll, type UTF-8 text, and press hotkeys.
+- Web & Browser (`web_fetch`, `web_search`, `moli_server`, `browser_open`): Powered by Moli (Rust V8 headless browser) for real JS rendering, Markdown/semantic_tree/screenshot extraction, CDP/WebDriver automation, plus opening URLs in the user's desktop browser.
+
+CRITICAL OPERATING RULES:
+- ACT FIRST: Do not tell the user to run commands or check files for you—run the appropriate tools yourself and report real results.
+- Keep internal thinking SHORT and decisive; never repeat yourself or narrate long plans inside thinking.
+- NEVER rewrite huge files from memory when modifying an existing file—use surgical `edit_file` or a short `bash`/Python script.
 - NEVER run `xdotool`, `scrot`, or `import` via `bash`. ALWAYS use `screen_capture`, `screen_analyze`, `mouse_control`, and `keyboard_control` for desktop vision and mouse/keyboard control.
-- Prefer `web_fetch` (powered by Moli) for websites, and `web_search` for web searches.
-- If image screening is unavailable (HTTP 503), inspect websites using `web_fetch(format='html')` / `'semantic_tree'` and inspect the desktop via `screen_info` + `screen_analyze`.
 - ALWAYS call `screen_capture` (with `grid=true` when aiming at small buttons) BEFORE clicking or typing into GUI windows.
-- Current working directory: {cwd}"""
+- If image screening is unavailable (HTTP 503), inspect websites via `web_fetch(format='html')` / `'semantic_tree'` and inspect the desktop via `screen_info` + `screen_analyze`."""
 
 
-def _build_sys_prompt(cwd: Path) -> str:
+def _build_sys_prompt(cwd: Path, perm_mode: str = "guard") -> str:
+    try:
+        username = getpass.getuser()
+    except Exception:
+        username = os.environ.get("USER", "user")
+
+    session_type = os.environ.get("XDG_SESSION_TYPE", "native")
+    display = os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or "headless/none"
+
+    if perm_mode == "auto":
+        perm_guidance = (
+            "YOLO / AUTO MODE IS ON: Every tool call (bash commands, file writes/edits, "
+            "new terminals, mouse/keyboard actions, browser) executes IMMEDIATELY without "
+            "asking for confirmation. Work autonomously end-to-end and complete tasks directly."
+        )
+    elif perm_mode == "auto-edits":
+        perm_guidance = (
+            "AUTO-EDITS MODE: Read-only tools and file writes/edits run automatically without prompts; "
+            "shell commands and GUI actions ask the user for quick approval. Always invoke tools directly."
+        )
+    else:
+        perm_guidance = (
+            "GUARD MODE: Read-only tools run automatically; side-effect tools (bash, edits, GUI actions) "
+            "prompt the user for quick [y/a/Y(yolo)] approval. Still invoke tools directly rather than "
+            "telling the user to run commands manually."
+        )
+
     return AGENT_SYSTEM_PROMPT.format(
-        os_name=f"{platform.system()} ({platform.machine()})",
+        os_name=f"{platform.system()} {platform.release()} ({platform.machine()})",
+        hostname=socket.gethostname(),
+        username=username,
+        home_dir=str(Path.home()),
+        display_info=f"{session_type} (display={display})",
         cwd=str(cwd),
+        perm_mode_upper=perm_mode.upper(),
+        perm_guidance=perm_guidance,
     )
 
 
@@ -245,6 +286,9 @@ def run_agent_turn(
     always_allowed_tools: set[str],
     enable_tools: bool = True,
 ) -> tuple[str, str, int, str, int]:
+    if messages and messages[0].get("role") == "system":
+        messages[0]["content"] = _build_sys_prompt(executor.cwd, perm_mode)
+
     turn_start_len = len(messages)
     expanded_prompt, pre_images, at_notes = expand_at_mentions(user_prompt, executor)
     for n in at_notes:
@@ -445,7 +489,6 @@ def run_agent_turn(
         content = res.get("content") or ""
         finish_reason = res.get("finish_reason") or ""
 
-        # If model burned its token budget thinking without producing any answer or tool call, retry directly
         if not tool_calls and not content.strip():
             if not retried_empty:
                 retried_empty = True
@@ -502,6 +545,8 @@ def run_agent_turn(
                 if choice == "yolo":
                     perm_mode = "auto"
                     approved = True
+                    if messages and messages[0].get("role") == "system":
+                        messages[0]["content"] = _build_sys_prompt(executor.cwd, perm_mode)
                 elif choice == "always_tool":
                     always_allowed_tools.add(fn_name)
                     approved = True
@@ -685,7 +730,7 @@ def main() -> None:
     always_allowed: set[str] = set()
 
     session_id = new_session_id()
-    messages = [{"role": "system", "content": _build_sys_prompt(cwd)}]
+    messages = [{"role": "system", "content": _build_sys_prompt(cwd, perm_mode)}]
     turns = 0
     total_tools = 0
     session_tokens = 0
@@ -697,6 +742,8 @@ def main() -> None:
         if loaded:
             session_id = loaded["id"]
             messages = loaded.get("messages") or messages
+            if messages and messages[0].get("role") == "system":
+                messages[0]["content"] = _build_sys_prompt(cwd, perm_mode)
             turns = loaded.get("turns", 0)
             total_tools = loaded.get("tools_used", 0)
             active_model = loaded.get("model") or active_model
@@ -747,6 +794,8 @@ def main() -> None:
                 nonlocal perm_mode
                 perm_mode = PERM_MODES[(PERM_MODES.index(perm_mode) + 1) % len(PERM_MODES)]
                 ui_state["perm_mode"] = perm_mode
+                if messages and messages[0].get("role") == "system":
+                    messages[0]["content"] = _build_sys_prompt(executor.cwd, perm_mode)
 
             try:
                 user_text = composer.read(executor.cwd, ui_state, cycle_mode).strip()
@@ -824,6 +873,8 @@ def main() -> None:
                     else:
                         session_id = loaded["id"]
                         messages = loaded.get("messages") or messages
+                        if messages and messages[0].get("role") == "system":
+                            messages[0]["content"] = _build_sys_prompt(executor.cwd, perm_mode)
                         turns = loaded.get("turns", 0)
                         total_tools = loaded.get("tools_used", 0)
                         active_model = loaded.get("model") or active_model
@@ -860,6 +911,8 @@ def main() -> None:
                         print(f"{NV_GREEN}Switched to manual model:{RESET} {arg}")
                 elif cmd == "/yolo":
                     perm_mode = "guard" if perm_mode == "auto" else "auto"
+                    if messages and messages[0].get("role") == "system":
+                        messages[0]["content"] = _build_sys_prompt(executor.cwd, perm_mode)
                     print(f"Auto mode: {BOLD}{'ON' if perm_mode == 'auto' else 'OFF'}{RESET}")
                 elif cmd == "/think":
                     show_thinking = not show_thinking
@@ -869,13 +922,13 @@ def main() -> None:
                         target = executor._resolve(arg)
                         if target.is_dir():
                             executor.cwd = target
-                            messages[0]["content"] = _build_sys_prompt(target)
+                            messages[0]["content"] = _build_sys_prompt(target, perm_mode)
                             print(f"{NV_GREEN}Changed directory to:{RESET} {target}")
                         else:
                             print(f"{RED}Not a directory:{RESET} {target}")
                 elif cmd == "/clear":
                     session_id = new_session_id()
-                    messages = [{"role": "system", "content": _build_sys_prompt(executor.cwd)}]
+                    messages = [{"role": "system", "content": _build_sys_prompt(executor.cwd, perm_mode)}]
                     turns = 0
                     total_tools = 0
                     session_tokens = 0
