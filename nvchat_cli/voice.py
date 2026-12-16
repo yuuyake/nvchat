@@ -28,16 +28,14 @@ MAC_PLIST_NAME = "com.nvchat.voice.plist"
 LOG_FILE = Path.home() / ".local" / "share" / "nvchat" / "voice.log"
 
 WAKE_PHRASES = (
-    "nvchat",
-    "nv chat",
-    "n v chat",
-    "envy chat",
-    "in v chat",
-    "and v chat",
-    "m v chat",
-    "any chat",
+    "nvidia",
+    "invidia",
+    "envidia",
+    "in video",
+    "n video",
+    "en video",
 )
-WAKE_REGEX = re.compile(r"\b(nv\s*chat|n\s*v\s*chat|envy\s*chat|in\s*v\s*chat|m\s*v\s*chat)\b", re.IGNORECASE)
+WAKE_REGEX = re.compile(r"\b(nvidia|invidia|envidia|in\s*video|n\s*video)\b", re.IGNORECASE)
 
 
 def _log(msg: str) -> None:
@@ -187,7 +185,6 @@ def run_voice_listener() -> None:
             time.sleep(5)
             continue
 
-        # Prefer 16kHz directly; fall back to mic's native rate and downsample
         rates_to_try = [16000] if native_rate == 16000 else [16000, native_rate]
         opened = False
 
@@ -214,13 +211,12 @@ def run_voice_listener() -> None:
                 with sd.RawInputStream(samplerate=rate, blocksize=block, device=dev_idx, dtype="int16", channels=1, callback=callback):
                     opened = True
                     dev_name = sd.query_devices(dev_idx).get("name", f"device #{dev_idx}")
-                    _log(f"Listening on mic '{dev_name}' ({rate}Hz) for wake word 'nvchat'...")
+                    _log(f"Listening on mic '{dev_name}' ({rate}Hz) for wake word 'nvidia'...")
 
                     while True:
                         try:
                             pcm = audio_q.get(timeout=2.0)
                         except queue.Empty:
-                            # Verify mic is still plugged in
                             cur_dev, _ = _pick_input_device(sd)
                             if cur_dev is None:
                                 raise RuntimeError("Microphone disconnected")
@@ -292,15 +288,15 @@ def install_voice_service() -> None:
         subprocess.run(["launchctl", "unload", str(plist_path)], capture_output=True)
         subprocess.run(["launchctl", "load", str(plist_path)], check=False)
         print(f"{NV_GREEN}✓ Installed & started macOS LaunchAgent:{RESET} {plist_path}")
+        print(f"{DIM}Say 'nvidia' into your mic anytime to launch a fullscreen terminal!{RESET}")
         return
 
-    # Linux: prefer systemd --user service, fallback to XDG autostart
     has_systemd_user = shutil.which("systemctl") is not None and subprocess.run(["systemctl", "--user", "status"], capture_output=True).returncode in (0, 3)
     if has_systemd_user:
         SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
         unit_path = SYSTEMD_USER_DIR / SERVICE_NAME
         unit = f"""[Unit]
-Description=nvchat Voice Wake-Word Listener
+Description=nvchat Voice Wake-Word Listener ('nvidia')
 After=graphical-session.target pipewire.service pulseaudio.service sound.target
 
 [Service]
@@ -318,17 +314,16 @@ WantedBy=default.target
         res = subprocess.run(["systemctl", "--user", "enable", "--now", SERVICE_NAME], capture_output=True, text=True)
         if res.returncode == 0:
             print(f"{NV_GREEN}✓ Installed & started systemd boot service:{RESET} {unit_path}")
-            print(f"{DIM}Say 'nvchat' into your mic anytime to launch a fullscreen terminal!{RESET}")
+            print(f"{DIM}Say 'nvidia' into your mic anytime to launch a fullscreen terminal!{RESET}")
             return
         print(f"{YELLOW}systemd --user enable returned: {res.stderr.strip()}{RESET}")
 
-    # XDG autostart fallback for non-systemd distros
     AUTOSTART_DIR.mkdir(parents=True, exist_ok=True)
     desktop_path = AUTOSTART_DIR / "nvchat-voice.desktop"
     desktop = f"""[Desktop Entry]
 Type=Application
 Name=nvchat Voice Wake-Word
-Comment=Listen for 'nvchat' and open fullscreen terminal
+Comment=Listen for 'nvidia' and open fullscreen terminal
 Exec={cmd_str}
 Hidden=false
 NoDisplay=true
@@ -372,7 +367,7 @@ def uninstall_voice_service() -> None:
 
 def print_voice_status() -> None:
     lines = [f"{NV_GREEN}{BOLD}◆ nvchat Voice Wake-Word Service{RESET}"]
-    lines.append(f"  {GRAY}Wake Word   {RESET}'nvchat'")
+    lines.append(f"  {GRAY}Wake Word   {RESET}'nvidia'")
     lines.append(f"  {GRAY}Vosk Model  {RESET}{NV_GREEN + '✓ ready' + RESET if VOSK_MODEL_DIR.is_dir() else YELLOW + 'not downloaded yet' + RESET}")
 
     if sys.platform == "darwin":
@@ -404,4 +399,4 @@ def print_voice_logs(tail: int = 30) -> None:
     for ln in lines[-tail:]:
         print(f"  {DIM}{ln}{RESET}")
     print()
-  
+    
