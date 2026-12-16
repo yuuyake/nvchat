@@ -21,10 +21,8 @@ PY_MODULE_TO_PIP = {
     "pynput": "pynput",
     "cv2": "opencv-python-headless",
     "PIL": "pillow",
-    "mss": "mss",
-    "rapidocr_onnxruntime": "rapidocr-onnxruntime",
-    "pyperclip": "pyperclip",
-    "psutil": "psutil",
+    "vosk": "vosk",
+    "sounddevice": "sounddevice",
 }
 
 
@@ -54,13 +52,29 @@ def _detect_pkg_manager() -> str:
 
 def _pkg_name_for(pm: str, logical: str) -> str:
     table = {
-        "apt-get": {"curl": "curl", "tk": "python3-tk", "venv": "python3-venv", "xdotool": "xdotool", "scrot": "scrot", "wmctrl": "wmctrl", "tmux": "tmux", "xclip": "xclip"},
-        "dnf": {"curl": "curl", "tk": "python3-tkinter", "venv": "python3", "xdotool": "xdotool", "scrot": "scrot", "wmctrl": "wmctrl", "tmux": "tmux", "xclip": "xclip"},
-        "pacman": {"curl": "curl", "tk": "tk", "venv": "python", "xdotool": "xdotool", "scrot": "scrot", "wmctrl": "wmctrl", "tmux": "tmux", "xclip": "xclip"},
-        "zypper": {"curl": "curl", "tk": "python3-tk", "venv": "python3", "xdotool": "xdotool", "scrot": "scrot", "wmctrl": "wmctrl", "tmux": "tmux", "xclip": "xclip"},
-        "brew": {"curl": "curl", "tk": "python-tk", "tmux": "tmux"},
+        "apt-get": {"curl": "curl", "tk": "python3-tk", "venv": "python3-venv", "portaudio": "libportaudio2", "xdotool": "xdotool", "scrot": "scrot", "wmctrl": "wmctrl", "tmux": "tmux"},
+        "dnf": {"curl": "curl", "tk": "python3-tkinter", "venv": "python3", "portaudio": "portaudio", "xdotool": "xdotool", "scrot": "scrot", "wmctrl": "wmctrl", "tmux": "tmux"},
+        "pacman": {"curl": "curl", "tk": "tk", "venv": "python", "portaudio": "portaudio", "xdotool": "xdotool", "scrot": "scrot", "wmctrl": "wmctrl", "tmux": "tmux"},
+        "zypper": {"curl": "curl", "tk": "python3-tk", "venv": "python3", "portaudio": "libportaudio2", "xdotool": "xdotool", "scrot": "scrot", "wmctrl": "wmctrl", "tmux": "tmux"},
+        "brew": {"curl": "curl", "tk": "python-tk", "portaudio": "portaudio", "tmux": "tmux"},
     }
     return table.get(pm, {}).get(logical, logical)
+
+
+def _has_portaudio() -> bool:
+    if sys.platform == "darwin":
+        return shutil.which("brew") is None or any(
+            p.exists() for p in (Path("/opt/homebrew/lib/libportaudio.dylib"), Path("/usr/local/lib/libportaudio.dylib"))
+        )
+    if shutil.which("ldconfig"):
+        res = subprocess.run(["ldconfig", "-p"], capture_output=True, text=True)
+        if "libportaudio" in res.stdout:
+            return True
+    return any(
+        Path(d).glob("libportaudio*")
+        for d in ("/usr/lib", "/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu", "/usr/lib64")
+        if Path(d).exists()
+    )
 
 
 def _install_system_packages(pm: str, pkgs: list[str]) -> bool:
@@ -107,11 +121,14 @@ def check_missing() -> tuple[list[str], list[str], bool]:
 
     bins = ["curl", "tmux"]
     if sys.platform.startswith("linux"):
-        bins.extend(["xdotool", "scrot", "wmctrl", "xclip"])
+        bins.extend(["xdotool", "scrot", "wmctrl"])
 
     for b in bins:
         if not shutil.which(b):
             missing_sys.append(_pkg_name_for(pm, b))
+
+    if not _has_portaudio():
+        missing_sys.append(_pkg_name_for(pm, "portaudio"))
 
     if importlib.util.find_spec("tkinter") is None:
         missing_sys.append(_pkg_name_for(pm, "tk"))
@@ -226,18 +243,7 @@ def print_doctor_report() -> None:
         "",
     ]
 
-    checks = [
-        ("pyautogui", "PyAutoGUI"),
-        ("pynput", "pynput"),
-        ("cv2", "OpenCV"),
-        ("mss", "mss"),
-        ("rapidocr_onnxruntime", "RapidOCR"),
-        ("pyperclip", "pyperclip"),
-        ("psutil", "psutil"),
-        ("PIL", "Pillow"),
-        ("tkinter", "Tkinter"),
-    ]
-    for mod, label in checks:
+    for mod, label in [("pyautogui", "PyAutoGUI"), ("pynput", "pynput"), ("cv2", "OpenCV"), ("PIL", "Pillow"), ("tkinter", "Tkinter"), ("vosk", "Vosk"), ("sounddevice", "SoundDevice")]:
         ok = importlib.util.find_spec(mod) is not None
         status = f"{NV_GREEN}✓ installed{RESET}" if ok else f"{RED}✗ missing{RESET}"
         rows.append(f"  {GRAY}{label:<12}{RESET}{status}")
@@ -245,7 +251,7 @@ def print_doctor_report() -> None:
     moli_status = f"{NV_GREEN}✓ {moli_ver or moli_bin}{RESET}" if moli_bin else f"{RED}✗ missing{RESET}"
     rows.append(f"  {GRAY}{'Moli':<12}{RESET}{moli_status}")
 
-    bins = ("curl", "tmux", "xclip", "xdotool", "scrot", "wmctrl") if sys.platform.startswith("linux") else ("curl", "tmux", "screencapture")
+    bins = ("curl", "tmux", "xdotool", "scrot", "wmctrl") if sys.platform.startswith("linux") else ("curl", "tmux", "screencapture")
     for b in bins:
         ok = shutil.which(b) is not None
         status = f"{NV_GREEN}✓ installed{RESET}" if ok else f"{RED}✗ missing{RESET}"
@@ -256,8 +262,8 @@ def print_doctor_report() -> None:
         for label, stmt in [
             ("PyAutoGUI GUI", "import pyautogui; pyautogui.size()"),
             ("pynput GUI", "from pynput import mouse, keyboard; mouse.Controller().position"),
-            ("mss Capture", "import mss; mss.mss().monitors"),
             ("OpenCV", "import cv2; cv2.__version__"),
+            ("Mic Input", "import sounddevice as sd; devs = [d for d in sd.query_devices() if d.get('max_input_channels', 0) > 0]; assert devs"),
         ]:
             try:
                 exec(stmt, {})
