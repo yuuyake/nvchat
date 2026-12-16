@@ -48,6 +48,13 @@ from .ui import (
 )
 from .updater import REPO_DIR, run_update
 from .usage import compute_stats, fmt_tokens, record_usage
+from .voice import (
+    install_voice_service,
+    print_voice_logs,
+    print_voice_status,
+    run_voice_listener,
+    uninstall_voice_service,
+)
 
 EDIT_TOOLS = {"write_file", "edit_file"}
 PERM_MODES = ("guard", "auto-edits", "auto")
@@ -129,8 +136,9 @@ def print_help() -> None:
   {NV_MINT}/stats{RESET} or {NV_MINT}/heatmap{RESET}                    Token heatmap & peak Day/Week/Month/Year
   {NV_MINT}/router [auto|fast|smart|vision|heavy|manual]{RESET}  Set routing mode
   {NV_MINT}/effort [low|medium|high]{RESET}              Set reasoning & router effort level
+  {NV_MINT}/voice [install|status|logs|uninstall]{RESET}   Manage boot mic wake-word ('nvchat') service
   {NV_MINT}/status{RESET}                                Show active mode, tiers, folder & tokens
-  {NV_MINT}/doctor{RESET}                                Check PyAutoGUI, pynput, OpenCV, Moli & system tools
+  {NV_MINT}/doctor{RESET}                                Check PyAutoGUI, pynput, OpenCV, Moli, Vosk & system tools
   {NV_MINT}/diff{RESET}                                  Show git status & diff summary
   {NV_MINT}/compact{RESET}                               Compress older turns to save tokens
   {NV_MINT}/update [--force]{RESET}                      Pull latest updates, install missing pkgs & reload
@@ -658,6 +666,8 @@ def main() -> None:
     parser.add_argument("--sessions", action="store_true", help="List saved conversations and exit")
     parser.add_argument("--stats", action="store_true", help="Show token heatmap & peak usage stats")
     parser.add_argument("--check", action="store_true", help="Check & install missing packages and show backend report")
+    parser.add_argument("--listen", action="store_true", help="Listen on mic for 'nvchat' wake word and open fullscreen terminal")
+    parser.add_argument("--service", choices=["install", "uninstall", "status", "logs"], help="Manage boot-time voice wake-word service")
     parser.add_argument("--update", action="store_true", help="Update nvchat from GitHub and install missing packages")
     parser.add_argument("--force", action="store_true", help="Force update (stashes local repo edits)")
     parser.add_argument("--yolo", action="store_true", help="Start in auto mode (approve all tools)")
@@ -674,6 +684,22 @@ def main() -> None:
 
     if args.model in tiers:
         args.model = tiers[args.model]
+
+    if args.listen:
+        run_voice_listener()
+        return
+
+    if args.service:
+        if args.service == "install":
+            ensure_dependencies(auto_confirm=False, reexec_into_venv=True)
+            install_voice_service()
+        elif args.service == "uninstall":
+            uninstall_voice_service()
+        elif args.service == "status":
+            print_voice_status()
+        elif args.service == "logs":
+            print_voice_logs()
+        return
 
     if args.update:
         run_update(force=args.force)
@@ -818,6 +844,19 @@ def main() -> None:
                     break
                 elif cmd == "/help":
                     print_help()
+                elif cmd == "/voice":
+                    sub = arg.lower()
+                    if sub == "install":
+                        install_voice_service()
+                    elif sub == "uninstall":
+                        uninstall_voice_service()
+                    elif sub == "logs":
+                        print_voice_logs()
+                    elif sub == "test":
+                        print(f"{NV_MINT}Testing foreground mic wake-word listener (Ctrl+C to stop)...{RESET}")
+                        run_voice_listener()
+                    else:
+                        print_voice_status()
                 elif cmd == "/doctor":
                     ensure_dependencies(auto_confirm=False, reexec_into_venv=False)
                     print_doctor_report()
