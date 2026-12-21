@@ -25,6 +25,7 @@ IGNORE_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "
 
 SLASH_COMMANDS = [
     ("/ui", "Audit & improve UI, CSS, layout, or components with top design model"),
+    ("/mcp", "Manage local & global MCP servers: add | remove | tools | reload"),
     ("/stats", "Show NVIDIA green token heatmap & peak Day/Week/Month/Year"),
     ("/router", "Set routing mode: auto | fast | smart | ui | vision | heavy | manual"),
     ("/effort", "Set thinking/routing effort: low | medium | high"),
@@ -163,7 +164,7 @@ class PromptComposer:
             logic_lines = buf.split("\n")
             prompt_rows: list[str] = []
             if not buf:
-                placeholder = f"{DARK_GRAY}Try \"look at my screen\" or /ui or /help{RESET}"
+                placeholder = f"{DARK_GRAY}Try \"look at my screen\" or /ui or /mcp or /help{RESET}"
                 prompt_rows.append(f"{NV_GREEN}{BOLD}❯{RESET} {placeholder}")
             else:
                 for i, ln in enumerate(logic_lines):
