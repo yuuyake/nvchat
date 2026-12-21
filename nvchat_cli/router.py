@@ -17,10 +17,16 @@ VISION_KEYWORDS = re.compile(
     re.IGNORECASE,
 )
 
+UI_KEYWORDS = re.compile(
+    r"\b(ui|ux|css|scss|tailwind|layout|stylesheet|style\.css|responsive|dark mode|"
+    r"navbar|sidebar|button|card|theme|frontend|dashboard|design)\b",
+    re.IGNORECASE,
+)
+
 SMART_KEYWORDS = re.compile(
     r"\b(code|bug|debug|fix|refactor|implement|build|create|write|edit|patch|"
     r"terminal|shell|bash|script|systemctl|docker|git|python|typescript|rust|c\+\+|"
-    r"css|html|localhost|server|browser|website|search|scrape|fetch|file|directory|"
+    r"html|localhost|server|browser|website|search|scrape|fetch|file|directory|"
     r"grep|error|traceback|exception|install|configure|linux|api|database|sql|test)\b|@git\b|@url:",
     re.IGNORECASE,
 )
@@ -98,7 +104,6 @@ class SmartRouter:
             if not live or cand in live:
                 return cand
 
-        # Final safety fallback to any non-excluded live chat model
         for fb in TIER_FALLBACKS["smart"]:
             if fb not in exclude and (not live or fb in live):
                 return fb
@@ -118,12 +123,12 @@ class SmartRouter:
         t0 = time.monotonic()
 
         stripped = prompt.strip()
-        for prefix, tier in (("@fast ", "fast"), ("@smart ", "smart"), ("@heavy ", "heavy"), ("@vision ", "vision")):
+        for prefix, tier in (("@fast ", "fast"), ("@smart ", "smart"), ("@heavy ", "heavy"), ("@vision ", "vision"), ("@ui ", "ui")):
             if stripped.lower().startswith(prefix) or stripped.lower() == prefix.strip():
                 chosen_tier = "smart" if (tier == "vision" and not images_enabled) else tier
                 return RouteDecision(chosen_tier, self.resolve_live_tier(chosen_tier), "explicit @tier", (time.monotonic() - t0) * 1000)
 
-        if mode in ("fast", "smart", "heavy", "vision"):
+        if mode in ("fast", "smart", "heavy", "vision", "ui"):
             chosen_tier = "smart" if (mode == "vision" and not images_enabled) else mode
             return RouteDecision(chosen_tier, self.resolve_live_tier(chosen_tier), f"locked:{mode}", (time.monotonic() - t0) * 1000)
 
@@ -136,13 +141,16 @@ class SmartRouter:
         if HEAVY_KEYWORDS.search(prompt) or len(prompt) + attached_chars > 3000:
             return RouteDecision("heavy", self.resolve_live_tier("heavy"), "deep/large context", (time.monotonic() - t0) * 1000)
 
+        if UI_KEYWORDS.search(prompt):
+            return RouteDecision("ui", self.resolve_live_tier("ui"), "UI/UX design", (time.monotonic() - t0) * 1000)
+
         if effort == "low" and len(prompt) + attached_chars < 2500 and not HEAVY_KEYWORDS.search(prompt):
             return RouteDecision("fast", self.resolve_live_tier("fast"), "effort:low", (time.monotonic() - t0) * 1000)
 
         if effort == "high" and (SMART_KEYWORDS.search(prompt) or attached_chars > 0):
             return RouteDecision("smart", self.resolve_live_tier("smart"), "effort:high", (time.monotonic() - t0) * 1000)
 
-        if has_history and last_tier in ("vision", "smart", "heavy") and len(stripped) < 90 and not FAST_GREETING.match(stripped) and not NO_VISION_PHRASES.search(prompt):
+        if has_history and last_tier in ("vision", "smart", "heavy", "ui") and len(stripped) < 90 and not FAST_GREETING.match(stripped) and not NO_VISION_PHRASES.search(prompt):
             use_tier = "smart" if (last_tier == "vision" and not images_enabled) else last_tier
             return RouteDecision(use_tier, self.resolve_live_tier(use_tier), f"follow-up:{use_tier}", (time.monotonic() - t0) * 1000)
 
@@ -165,8 +173,9 @@ class SmartRouter:
                     {
                         "role": "system",
                         "content": (
-                            "Classify the user prompt into exactly one word: FAST, SMART, or HEAVY.\n"
+                            "Classify the user prompt into exactly one word: FAST, SMART, UI, or HEAVY.\n"
                             "- FAST: simple Q&A, chat, definitions, short summaries.\n"
+                            "- UI: frontend, CSS, HTML, styling, layout, design, components.\n"
                             "- SMART: coding, Linux commands, file edits, web search, browser/terminal/desktop actions.\n"
                             "- HEAVY: large architecture, multi-file system design, deep debugging.\n"
                             "Reply with ONE word only."
@@ -187,6 +196,8 @@ class SmartRouter:
             elapsed = (time.monotonic() - t0) * 1000
             if "HEAVY" in label:
                 return RouteDecision("heavy", self.resolve_live_tier("heavy"), "ai-routed", elapsed)
+            if "UI" in label:
+                return RouteDecision("ui", self.resolve_live_tier("ui"), "ai-routed", elapsed)
             if "SMART" in label:
                 return RouteDecision("smart", self.resolve_live_tier("smart"), "ai-routed", elapsed)
             return RouteDecision("fast", self.resolve_live_tier("fast"), "ai-routed", elapsed)
