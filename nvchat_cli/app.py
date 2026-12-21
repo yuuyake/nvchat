@@ -62,6 +62,15 @@ PERM_MODES = ("guard", "auto-edits", "auto")
 MAX_TOOL_STEPS = 64
 DISABLE_IMAGES_RE = re.compile(r"\b(stop viewing images|no images|disable images|without images)\b", re.IGNORECASE)
 
+UI_IMPROVE_TEMPLATE = """UI/UX IMPROVEMENT MODE:
+User request: {goal}
+
+Instructions:
+1. Inspect the workspace UI files (`list_files`, `read_file`) or target URL (`web_fetch(format='html')` / `'semantic_tree'`) first—never guess file paths or styles.
+2. Check for broken CSS/asset links, layout/overflow/alignment bugs, color contrast, spacing/typography hierarchy, responsive sizing, and interactive hover/focus states.
+3. Apply clean, high-craft surgical edits (`edit_file` / `write_file`) preserving existing functionality while visibly upgrading visual polish and usability.
+4. Verify your changes (e.g. check HTML/CSS references or test localhost if running) and summarize what improved."""
+
 AGENT_SYSTEM_PROMPT = """You are nvchat, a capable autonomous desktop, terminal, and coding AI with direct access to the user's local machine.
 
 MACHINE & ENVIRONMENT:
@@ -133,8 +142,9 @@ def print_help() -> None:
     print(
         f"""
 {NV_GREEN}{BOLD}Slash Commands (type / for live autocomplete):{RESET}
+  {NV_MINT}/ui [file|url|goal]{RESET}                    Audit & improve UI, CSS & layout using top design model
   {NV_MINT}/stats{RESET} or {NV_MINT}/heatmap{RESET}                    Token heatmap & peak Day/Week/Month/Year
-  {NV_MINT}/router [auto|fast|smart|vision|heavy|manual]{RESET}  Set routing mode
+  {NV_MINT}/router [auto|fast|smart|ui|vision|heavy|manual]{RESET}  Set routing mode
   {NV_MINT}/effort [low|medium|high]{RESET}              Set reasoning & router effort level
   {NV_MINT}/images [on|off]{RESET}                       Toggle image/screenshot attachments
   {NV_MINT}/voice [install|status|logs|uninstall]{RESET}   Manage boot mic wake-word ('nvidia') service
@@ -156,7 +166,7 @@ def print_help() -> None:
   {NV_MINT}/exit{RESET} or {NV_MINT}Ctrl+D{RESET}                        Quit
 
 {NV_GREEN}{BOLD}@ Commands (type @ for live autocomplete):{RESET}
-  {NV_MINT}@fast{RESET} / {NV_MINT}@smart{RESET} / {NV_MINT}@vision{RESET} / {NV_MINT}@heavy{RESET}  Force a tier for this message
+  {NV_MINT}@ui{RESET} / {NV_MINT}@fast{RESET} / {NV_MINT}@smart{RESET} / {NV_MINT}@vision{RESET} / {NV_MINT}@heavy{RESET}  Force a tier for this message
   {NV_MINT}@screen{RESET}                                Auto-capture & attach desktop screenshot
   {NV_MINT}@git{RESET}                                   Attach git status & diff into prompt
   {NV_MINT}@<filepath>{RESET}                            Attach a local file directly into prompt
@@ -176,7 +186,7 @@ def expand_at_mentions(raw_prompt: str, executor: ToolExecutor, images_enabled: 
 
     for tok in tokens:
         low = tok.lower()
-        if low in ("@fast", "@smart", "@vision", "@heavy"):
+        if low in ("@fast", "@smart", "@vision", "@heavy", "@ui"):
             kept_tokens.append(tok)
             continue
 
@@ -317,7 +327,7 @@ def run_agent_turn(
     active_model = decision.model
     used_tier = decision.tier
     clean_prompt = expanded_prompt
-    for prefix in ("@fast ", "@smart ", "@heavy ", "@vision "):
+    for prefix in ("@fast ", "@smart ", "@heavy ", "@vision ", "@ui "):
         if clean_prompt.strip().lower().startswith(prefix):
             clean_prompt = clean_prompt.strip()[len(prefix):]
             break
@@ -452,7 +462,6 @@ def run_agent_turn(
                 del messages[turn_start_len:]
                 return active_model, used_tier, tools_executed, perm_mode, turn_tokens, images_enabled
 
-            # 1) NVIDIA 503 / 502 / 504 / timeout / safety screening outages
             if any(code in low_err for code in ("http 503", "http 502", "http 504", "safety screening", "timed out", "timeout")):
                 if _has_active_images(messages) and ("503" in low_err or "safety screening" in low_err):
                     failed_models.add(active_model)
@@ -476,7 +485,6 @@ def run_agent_turn(
                     step_tools_enabled = enable_tools
                     continue
 
-                # Model stalled / timed out -> fail over to faster live model
                 failed_models.add(active_model)
                 alt = router.resolve_live_tier("smart", exclude=failed_models)
                 if alt not in failed_models:
@@ -490,7 +498,6 @@ def run_agent_turn(
                 time.sleep(1.2)
                 continue
 
-            # 2) Model doesn't support tool calling
             if step_tools_enabled and ("tool" in low_err or "function" in low_err):
                 if _has_active_images(messages):
                     print(f"{YELLOW}{short_model(active_model)} doesn't support tools with images; retrying image step without tools...{RESET}")
@@ -503,10 +510,9 @@ def run_agent_turn(
                     active_model = alt
                     continue
 
-            # 3) Model EOL (410) or not found (404)
             if any(code in low_err for code in ("http 410", "http 404", "end of life", "not found", "does not exist")):
                 failed_models.add(active_model)
-                fallback_tier = used_tier if used_tier in ("fast", "smart", "heavy", "vision") else "smart"
+                fallback_tier = used_tier if used_tier in ("fast", "smart", "heavy", "vision", "ui") else "smart"
                 alt = router.resolve_live_tier(fallback_tier, exclude=failed_models)
                 if alt not in failed_models:
                     print(f"{YELLOW}{short_model(active_model)} unavailable ({err_msg.split(':')[0]}); falling back to {short_model(alt)}...{RESET}")
@@ -706,7 +712,7 @@ def main() -> None:
     parser.add_argument("prompt", nargs="*", help="One-shot prompt (omit for interactive UI)")
     parser.add_argument("-V", "--version", action="version", version=f"nvchat {__version__}")
     parser.add_argument("-m", "--model", default=cfg.get("default_model", tiers["smart"]), help="Manual model ID")
-    parser.add_argument("--router", choices=["auto", "fast", "smart", "vision", "heavy", "manual"], default=cfg.get("router_mode", "auto"))
+    parser.add_argument("--router", choices=["auto", "fast", "smart", "ui", "vision", "heavy", "manual"], default=cfg.get("router_mode", "auto"))
     parser.add_argument("--effort", choices=["low", "medium", "high"], default=cfg.get("effort", "medium"))
     parser.add_argument("-c", "--continue", dest="cont", action="store_true", help="Resume the most recent saved conversation")
     parser.add_argument("--resume", metavar="ID_OR_NUM", help="Resume a specific saved conversation")
@@ -888,6 +894,9 @@ def main() -> None:
             if not user_text:
                 continue
 
+            turn_router_mode = router_mode
+            turn_effort = effort
+
             if user_text.startswith("/"):
                 parts = user_text.split(maxsplit=1)
                 cmd = parts[0].lower()
@@ -897,6 +906,12 @@ def main() -> None:
                     break
                 elif cmd == "/help":
                     print_help()
+                    continue
+                elif cmd in ("/ui", "/design"):
+                    goal = arg or "Inspect the UI files in this directory, fix any CSS/layout/contrast/responsiveness issues, and upgrade visual polish."
+                    user_text = UI_IMPROVE_TEMPLATE.format(goal=goal)
+                    turn_router_mode = "ui"
+                    turn_effort = "high"
                 elif cmd == "/images":
                     if arg.lower() in ("on", "true", "1"):
                         images_enabled = True
@@ -907,6 +922,7 @@ def main() -> None:
                         print(f"{YELLOW}Image/screenshot mode:{RESET} OFF (stripped cached images)")
                     else:
                         print(f"Image/screenshot mode: {BOLD}{'ON' if images_enabled else 'OFF'}{RESET} (usage: /images on|off)")
+                    continue
                 elif cmd == "/voice":
                     sub = arg.lower()
                     if sub == "install":
@@ -920,9 +936,11 @@ def main() -> None:
                         run_voice_listener()
                     else:
                         print_voice_status()
+                    continue
                 elif cmd == "/doctor":
                     ensure_dependencies(auto_confirm=False, reexec_into_venv=False)
                     print_doctor_report()
+                    continue
                 elif cmd == "/update":
                     updated, _ = run_update(force=("--force" in arg or "-f" in arg))
                     if updated:
@@ -935,9 +953,11 @@ def main() -> None:
                             restart_args.append("--yolo")
                         print(f"{NV_GREEN}Reloading nvchat...{RESET}\n")
                         os.execv(sys.executable, restart_args)
+                    continue
                 elif cmd in ("/stats", "/heatmap", "/usage", "/tokens"):
                     print()
                     print_stats_dashboard(compute_stats())
+                    continue
                 elif cmd == "/status":
                     draw_box(
                         [
@@ -951,12 +971,14 @@ def main() -> None:
                         border_color=NV_EMERALD,
                     )
                     print()
+                    continue
                 elif cmd == "/effort":
                     if arg in ("low", "medium", "high"):
                         effort = arg
                         print(f"{NV_GREEN}Effort set to:{RESET} {effort}")
                     else:
                         print(f"Current effort: {NV_LIME}{effort}{RESET} (options: low | medium | high)")
+                    continue
                 elif cmd == "/diff":
                     res = subprocess.run(["git", "status", "-sb"], cwd=str(executor.cwd), capture_output=True, text=True)
                     diff = subprocess.run(["git", "diff", "--stat"], cwd=str(executor.cwd), capture_output=True, text=True)
@@ -964,10 +986,13 @@ def main() -> None:
                     if diff.stdout.strip():
                         print(diff.stdout.strip())
                     print()
+                    continue
                 elif cmd == "/compact":
                     messages = compact_history(api_key, args.base_url, router, messages)
+                    continue
                 elif cmd in ("/sessions", "/convos", "/history"):
                     print_sessions_table(list_sessions(), session_id)
+                    continue
                 elif cmd == "/resume":
                     loaded = load_session(arg)
                     if not loaded:
@@ -983,23 +1008,27 @@ def main() -> None:
                         total_tools = loaded.get("tools_used", 0)
                         active_model = loaded.get("model") or active_model
                         print(f"{NV_GREEN}Resumed:{RESET} {loaded.get('title', session_id)} ({turns} turns)")
+                    continue
                 elif cmd == "/delete":
                     if not arg:
                         print(f"{YELLOW}Usage: /delete <num or id>{RESET}")
                     else:
                         deleted = delete_session(arg)
                         print(f"{NV_GREEN}Deleted session {deleted}{RESET}" if deleted else f"{RED}Session not found.{RESET}")
+                    continue
                 elif cmd == "/save":
                     export_markdown(arg, messages)
+                    continue
                 elif cmd == "/router":
                     if arg == "refresh":
                         router.get_live_models(refresh=True)
                         print(f"{NV_GREEN}Refreshed live NVIDIA NIM model catalog.{RESET}")
-                    elif arg in ("auto", "fast", "smart", "vision", "heavy", "manual"):
+                    elif arg in ("auto", "fast", "smart", "ui", "vision", "heavy", "manual"):
                         router_mode = arg
                         print(f"{NV_GREEN}Router mode:{RESET} {router_mode}")
                     else:
                         print(f"Router mode: {NV_LIME}{router_mode}{RESET} | Tiers: {tiers}")
+                    continue
                 elif cmd == "/models":
                     try:
                         models = fetch_models(api_key, args.base_url, arg)
@@ -1008,6 +1037,7 @@ def main() -> None:
                         print(f"{DIM}({len(models)} models){RESET}")
                     except RuntimeError as e:
                         print(f"{RED}{e}{RESET}")
+                    continue
                 elif cmd == "/model":
                     if not arg:
                         print(f"Active model: {NV_GREEN}{active_model}{RESET}")
@@ -1017,14 +1047,17 @@ def main() -> None:
                         active_model = resolved
                         router_mode = "manual"
                         print(f"{NV_GREEN}Switched to manual model:{RESET} {resolved}")
+                    continue
                 elif cmd == "/yolo":
                     perm_mode = "guard" if perm_mode == "auto" else "auto"
                     if messages and messages[0].get("role") == "system":
                         messages[0]["content"] = _build_sys_prompt(executor.cwd, perm_mode, images_enabled)
                     print(f"Auto mode: {BOLD}{'ON' if perm_mode == 'auto' else 'OFF'}{RESET}")
+                    continue
                 elif cmd == "/think":
                     show_thinking = not show_thinking
                     print(f"Thinking traces: {BOLD}{'ON' if show_thinking else 'OFF'}{RESET}")
+                    continue
                 elif cmd == "/cd":
                     if arg:
                         target = executor._resolve(arg)
@@ -1034,6 +1067,7 @@ def main() -> None:
                             print(f"{NV_GREEN}Changed directory to:{RESET} {target}")
                         else:
                             print(f"{RED}Not a directory:{RESET} {target}")
+                    continue
                 elif cmd == "/clear":
                     session_id = new_session_id()
                     messages = [{"role": "system", "content": _build_sys_prompt(executor.cwd, perm_mode, images_enabled)}]
@@ -1042,18 +1076,19 @@ def main() -> None:
                     session_tokens = 0
                     last_tier = ""
                     print(f"{YELLOW}Started fresh conversation ({session_id}).{RESET}")
+                    continue
                 else:
                     print(f"{YELLOW}Unknown command: {cmd}. Type /help.{RESET}")
-                continue
+                    continue
 
             print()
             used_model, used_tier, used_tools, perm_mode, turn_tok, images_enabled = run_agent_turn(
                 api_key=api_key,
                 base_url=args.base_url,
                 router=router,
-                router_mode=router_mode,
+                router_mode=turn_router_mode,
                 manual_model=args.model,
-                effort=effort,
+                effort=turn_effort,
                 last_tier=last_tier,
                 messages=messages,
                 executor=executor,
