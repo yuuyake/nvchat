@@ -59,6 +59,7 @@ CONFIG_FILE = CONFIG_DIR / "config.json"
 HISTORY_FILE = CONFIG_DIR / "history"
 SESSIONS_DIR = CONFIG_DIR / "sessions"
 USAGE_FILE = CONFIG_DIR / "usage.json"
+GLOBAL_MCP_FILE = CONFIG_DIR / "mcp.json"
 SCREENS_DIR = Path("/tmp/nvchat_screens")
 
 
