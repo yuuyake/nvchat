@@ -27,6 +27,7 @@ SLASH_COMMANDS = [
     ("/stats", "Show NVIDIA green token heatmap & peak Day/Week/Month/Year"),
     ("/router", "Set routing mode: auto | fast | smart | vision | heavy | manual"),
     ("/effort", "Set thinking/routing effort: low | medium | high"),
+    ("/images", "Toggle image/screenshot mode: on | off"),
     ("/voice", "Manage boot mic wake-word service: install | status | logs | uninstall"),
     ("/status", "Show active router, model, effort, cwd & token counters"),
     ("/doctor", "Check PyAutoGUI, pynput, OpenCV, Moli, Vosk & system package status"),
@@ -50,7 +51,7 @@ AT_BUILTINS = [
     ("@fast", "Route this prompt to fast tier (lightning-30b)"),
     ("@smart", "Route this prompt to smart coding/tools tier (super-vl-120b)"),
     ("@vision", "Route this prompt to desktop vision tier (super-vl-120b)"),
-    ("@heavy", "Route this prompt to heavy coding tier (qwen3-coder-480b)"),
+    ("@heavy", "Route this prompt to heavy coding tier (mistral-large-4)"),
     ("@screen", "Capture & attach live desktop screenshot to this prompt"),
     ("@git", "Attach git status & diff to this prompt"),
     ("@url:", "Fetch a webpage URL directly into prompt context"),
@@ -363,4 +364,3 @@ class PromptComposer:
                     render()
         finally:
             termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
-            
