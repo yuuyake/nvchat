@@ -192,13 +192,13 @@ def _mini_spark_heatmap(daily: dict, days: int = 14) -> str:
     return "".join(cells)
 
 
-def print_banner(router_mode: str, tiers: dict[str, str], active_model: str, cwd: Path, perm_mode: str, effort: str, session_id: str, stats: dict) -> None:
+def print_banner(router_mode: str, tiers: dict[str, str], active_model: str, cwd: Path, perm_mode: str, effort: str, session_id: str, stats: dict, mcp_summary: str = "") -> None:
     branch = get_git_branch(cwd)
     loc = short_cwd(cwd) + (f" ({branch})" if branch else "")
 
     if router_mode == "auto":
         route_label = f"Smart Router (✦ {short_model(tiers['fast'])} · {short_model(tiers['smart'])})"
-    elif router_mode in ("fast", "smart", "heavy", "vision"):
+    elif router_mode in ("fast", "smart", "heavy", "vision", "ui"):
         route_label = f"{router_mode.title()} Router ({short_model(tiers[router_mode])})"
     else:
         route_label = f"Manual ({short_model(active_model)})"
@@ -207,15 +207,16 @@ def print_banner(router_mode: str, tiers: dict[str, str], active_model: str, cwd
     today_t = fmt_tokens(stats.get("today_tokens", 0))
     peak_d = fmt_tokens(stats.get("peak_day", ("—", 0))[1])
     streak = stats.get("streak", 0)
+    mcp_txt = f" · mcp:{mcp_summary}" if mcp_summary else ""
 
     info_lines = [
         f"{BOLD}{WHITE}nvchat{RESET} {NV_MINT}v{__version__}{RESET} {YELLOW}[BETA]{RESET} {GRAY}· NVIDIA NIM{RESET}",
         f"{GRAY}{route_label}{RESET}",
         f"{GRAY}{loc}{RESET}",
-        f"{DARK_GRAY}build.nvidia.com · session {session_id}{RESET}",
+        f"{DARK_GRAY}build.nvidia.com · session {session_id}{mcp_txt}{RESET}",
         "",
         f"{GRAY}Tokens:{RESET} {spark} {GRAY}today {NV_GREEN}{today_t}{RESET} · {GRAY}peak/day {NV_LIME}{peak_d}{RESET} · {GRAY}streak {WHITE}{streak}d{RESET}",
-        f"{DARK_GRAY}effort:{effort} · mode:{perm_mode} · /stats heatmap · /doctor · Shift+Q stop AI{RESET}",
+        f"{DARK_GRAY}effort:{effort} · mode:{perm_mode} · /ui · /mcp · /stats · Shift+Q stop AI{RESET}",
     ]
 
     w = full_term_width()
@@ -454,12 +455,20 @@ class Spinner:
 
 
 def print_route_badge(tier: str, model: str, reason: str, ms: float) -> None:
-    color = {"fast": CYAN, "smart": NV_GREEN, "heavy": NV_LIME, "vision": YELLOW}.get(tier, WHITE)
-    icon = {"fast": "✦", "smart": "◆", "heavy": "▲", "vision": "◎"}.get(tier, "•")
+    color = {"fast": CYAN, "smart": NV_GREEN, "heavy": NV_LIME, "vision": YELLOW, "ui": NV_MINT}.get(tier, WHITE)
+    icon = {"fast": "✦", "smart": "◆", "heavy": "▲", "vision": "◎", "ui": "❖"}.get(tier, "•")
     print(f"{DIM}{icon} Route [{RESET}{color}{tier}{RESET}{DIM}] → {short_model(model)} ({reason}, {ms:.0f}ms){RESET}")
 
 
 def format_tool_header(name: str, args: dict) -> str:
+    if name.startswith("mcp__"):
+        parts = name.split("__", 2)
+        display_name = f"mcp:{parts[1]}/{parts[2]}" if len(parts) == 3 else name
+        preview = ", ".join(f"{k}={v}" for k, v in args.items())
+        if len(preview) > 60:
+            preview = preview[:57] + "…"
+        return f"{NV_LIME}●{RESET} {BOLD}{display_name}{RESET}{GRAY}({preview}){RESET}"
+
     if name == "screen_capture":
         flags = []
         if args.get("grid"):
