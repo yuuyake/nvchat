@@ -5,6 +5,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import socket
 import subprocess
 import sys
@@ -18,6 +19,7 @@ from .client import chat_completion, fetch_models
 from .composer import PromptComposer
 from .config import BASE_URL, CONFIG_DIR, HISTORY_FILE, get_api_key, get_tiers, load_config, save_config
 from .deps import ensure_dependencies, print_doctor_report
+from .mcp import MCPManager
 from .router import SmartRouter
 from .storage import delete_session, list_sessions, load_session, new_session_id, save_session
 from .tools import READ_ONLY_TOOLS, TOOL_DEFINITIONS, ToolExecutor
@@ -86,6 +88,7 @@ FULL MACHINE CAPABILITIES:
 - Filesystem (`read_file`, `write_file`, `edit_file`, `list_files`, `grep_search`): Read, create, edit, and search files anywhere on the machine.
 - Desktop Vision & GUI Control (`screen_capture`, `screen_info`, `screen_analyze`, `mouse_control`, `keyboard_control`): Powered by PyAutoGUI, pynput, and OpenCV.
 - Web & Browser (`web_fetch`, `web_search`, `moli_server`, `browser_open`): Powered by Moli (Rust V8 headless browser) for real JS rendering, Markdown/semantic_tree/HTML extraction, plus desktop browser launch.
+- MCP Servers: {mcp_note}
 
 CRITICAL OPERATING RULES:
 - ACT FIRST: Run tools directly instead of telling the user to run commands.
@@ -95,7 +98,7 @@ CRITICAL OPERATING RULES:
 - {vision_note}"""
 
 
-def _build_sys_prompt(cwd: Path, perm_mode: str = "guard", images_enabled: bool = True) -> str:
+def _build_sys_prompt(cwd: Path, perm_mode: str = "guard", images_enabled: bool = True, mcp_summary: str = "") -> str:
     try:
         username = getpass.getuser()
     except Exception:
@@ -120,10 +123,12 @@ def _build_sys_prompt(cwd: Path, perm_mode: str = "guard", images_enabled: bool 
             "Invoke tools directly rather than telling the user to run commands."
         )
 
-    if images_enabled:
-        vision_note = "Call `screen_capture` (with `grid=true` for small targets) before clicking GUI windows."
-    else:
-        vision_note = "IMAGE INPUTS ARE DISABLED (use `bash`, `read_file`, `web_fetch(format='html'/'markdown')`, `screen_info`, and `screen_analyze` instead — do NOT request screenshots)."
+    vision_note = (
+        "Call `screen_capture` (with `grid=true` for small targets) before clicking GUI windows."
+        if images_enabled
+        else "IMAGE INPUTS ARE DISABLED (use `bash`, `read_file`, `web_fetch(format='html'/'markdown')`, `screen_info`, and `screen_analyze` instead — do NOT request screenshots)."
+    )
+    mcp_note = f"Connected ({mcp_summary}); call `mcp__*` tools whenever relevant." if mcp_summary else "None currently connected."
 
     return AGENT_SYSTEM_PROMPT.format(
         os_name=f"{platform.system()} {platform.release()} ({platform.machine()})",
@@ -134,6 +139,7 @@ def _build_sys_prompt(cwd: Path, perm_mode: str = "guard", images_enabled: bool 
         cwd=str(cwd),
         perm_mode_upper=perm_mode.upper(),
         perm_guidance=perm_guidance,
+        mcp_note=mcp_note,
         vision_note=vision_note,
     )
 
@@ -143,6 +149,7 @@ def print_help() -> None:
         f"""
 {NV_GREEN}{BOLD}Slash Commands (type / for live autocomplete):{RESET}
   {NV_MINT}/ui [file|url|goal]{RESET}                    Audit & improve UI, CSS & layout using top design model
+  {NV_MINT}/mcp [add|remove|tools|reload|...]{RESET}     Manage local & global MCP servers
   {NV_MINT}/stats{RESET} or {NV_MINT}/heatmap{RESET}                    Token heatmap & peak Day/Week/Month/Year
   {NV_MINT}/router [auto|fast|smart|ui|vision|heavy|manual]{RESET}  Set routing mode
   {NV_MINT}/effort [low|medium|high]{RESET}              Set reasoning & router effort level
@@ -161,7 +168,7 @@ def print_help() -> None:
   {NV_MINT}/model <id>{RESET}                            Switch manual model (auto-resolves short names)
   {NV_MINT}/yolo{RESET}                                  Toggle auto mode (approve all tools)
   {NV_MINT}/think{RESET}                                 Toggle reasoning traces
-  {NV_MINT}/cd <path>{RESET}                             Change working directory
+  {NV_MINT}/cd <path>{RESET}                             Change working directory (reloads local MCPs)
   {NV_MINT}/clear{RESET}                                 Start a fresh conversation
   {NV_MINT}/exit{RESET} or {NV_MINT}Ctrl+D{RESET}                        Quit
 
@@ -175,6 +182,73 @@ def print_help() -> None:
 {DIM}Shortcuts: Shift+Tab cycles guard -> auto-edits -> auto mode | Shift+Q stops AI thinking/streaming.{RESET}
 """
     )
+
+
+def handle_mcp_command(arg: str, mcp: MCPManager) -> None:
+    if not arg or arg.strip() in ("list", "status"):
+        mcp.print_status()
+        return
+
+    try:
+        parts = shlex.split(arg)
+    except ValueError as e:
+        print(f"{RED}Invalid syntax:{RESET} {e}")
+        return
+
+    sub = parts[0].lower()
+    rest = parts[1:]
+
+    if sub == "reload":
+        sp = Spinner("Reloading MCP servers", hint="")
+        sp.start()
+        mcp.reload()
+        sp.stop()
+        mcp.print_status()
+    elif sub == "tools":
+        mcp.print_tools(rest[0] if rest else "")
+    elif sub == "add":
+        local = False
+        cleaned: list[str] = []
+        for p in rest:
+            if p in ("--local", "-l"):
+                local = True
+            elif p in ("--global", "-g"):
+                local = False
+            else:
+                cleaned.append(p)
+        if len(cleaned) < 2:
+            print(f"{YELLOW}Usage: /mcp add [--local|--global] <name> <command_or_url> [args...]{RESET}")
+            return
+        mcp.add_server(cleaned[0], cleaned[1], cleaned[2:], local=local)
+        mcp.print_status()
+    elif sub in ("remove", "rm", "delete"):
+        local: bool | None = None
+        cleaned = []
+        for p in rest:
+            if p in ("--local", "-l"):
+                local = True
+            elif p in ("--global", "-g"):
+                local = False
+            else:
+                cleaned.append(p)
+        if not cleaned:
+            print(f"{YELLOW}Usage: /mcp remove [--local|--global] <name>{RESET}")
+            return
+        if not mcp.remove_server(cleaned[0], local=local):
+            print(f"{RED}MCP server '{cleaned[0]}' not found.{RESET}")
+    elif sub in ("enable", "disable"):
+        if not rest:
+            print(f"{YELLOW}Usage: /mcp {sub} <name>{RESET}")
+            return
+        if mcp.set_enabled(rest[0], enabled=(sub == "enable")):
+            mcp.print_status()
+        else:
+            print(f"{RED}MCP server '{rest[0]}' not found.{RESET}")
+    else:
+        print(
+            f"{YELLOW}MCP subcommands:{RESET} /mcp | /mcp add [--local] <name> <cmd|url> [args] | "
+            f"/mcp remove <name> | /mcp enable|disable <name> | /mcp tools | /mcp reload"
+        )
 
 
 def expand_at_mentions(raw_prompt: str, executor: ToolExecutor, images_enabled: bool = True) -> tuple[str, list[dict], list[str]]:
@@ -284,6 +358,7 @@ def run_agent_turn(
     last_tier: str,
     messages: list[dict],
     executor: ToolExecutor,
+    mcp: MCPManager,
     user_prompt: str,
     temperature: float,
     max_tokens: int,
@@ -302,7 +377,7 @@ def run_agent_turn(
         _strip_all_images(messages, "[image omitted; image mode disabled]")
 
     if messages and messages[0].get("role") == "system":
-        messages[0]["content"] = _build_sys_prompt(executor.cwd, perm_mode, images_enabled)
+        messages[0]["content"] = _build_sys_prompt(executor.cwd, perm_mode, images_enabled, mcp.summary_text())
 
     turn_start_len = len(messages)
     expanded_prompt, pre_images, at_notes = expand_at_mentions(user_prompt, executor, images_enabled=images_enabled)
@@ -345,6 +420,7 @@ def run_agent_turn(
     eff_thinking = False if effort == "low" else show_thinking
     eff_max_tokens = 4096 if effort == "low" else (16384 if effort == "high" else max(max_tokens, 8192))
 
+    all_tools = TOOL_DEFINITIONS + mcp.get_tool_definitions()
     tools_executed = 0
     turn_tokens = 0
     failed_models: set[str] = set()
@@ -403,7 +479,7 @@ def run_agent_turn(
                     base_url=base_url,
                     model=active_model,
                     messages=messages,
-                    tools=TOOL_DEFINITIONS if step_tools_enabled else None,
+                    tools=all_tools if step_tools_enabled else None,
                     temperature=temperature,
                     max_tokens=step_max_tokens,
                     stream=stream,
@@ -478,7 +554,7 @@ def run_agent_turn(
                     )
                     images_enabled = False
                     if messages and messages[0].get("role") == "system":
-                        messages[0]["content"] = _build_sys_prompt(executor.cwd, perm_mode, images_enabled=False)
+                        messages[0]["content"] = _build_sys_prompt(executor.cwd, perm_mode, images_enabled=False, mcp_summary=mcp.summary_text())
                     print(f"{YELLOW}NVIDIA image screener is down (503) — disabled images and continuing with text/DOM/bash tools...{RESET}")
                     active_model = router.resolve_live_tier("smart", exclude=failed_models - {router.tiers["smart"]})
                     used_tier = "smart"
@@ -588,10 +664,13 @@ def run_agent_turn(
                 old_raw = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
                 print_diff_preview(fn_args["path"], old_raw, fn_args["content"])
 
+            is_mcp = fn_name.startswith("mcp__")
+            is_ro = mcp.is_read_only(fn_name) if is_mcp else (fn_name in READ_ONLY_TOOLS)
+
             approved = (
                 perm_mode == "auto"
                 or (perm_mode == "auto-edits" and fn_name in EDIT_TOOLS)
-                or (fn_name in READ_ONLY_TOOLS)
+                or is_ro
                 or (fn_name in always_allowed_tools)
             )
             if not approved:
@@ -601,7 +680,7 @@ def run_agent_turn(
                     perm_mode = "auto"
                     approved = True
                     if messages and messages[0].get("role") == "system":
-                        messages[0]["content"] = _build_sys_prompt(executor.cwd, perm_mode, images_enabled)
+                        messages[0]["content"] = _build_sys_prompt(executor.cwd, perm_mode, images_enabled, mcp.summary_text())
                 elif choice == "always_tool":
                     always_allowed_tools.add(fn_name)
                     approved = True
@@ -614,16 +693,24 @@ def run_agent_turn(
                 continue
 
             tools_executed += 1
-            ok, summary, detailed = executor.execute(fn_name, fn_args)
-            preview = detailed if fn_name in ("bash", "terminal_session", "web_search", "grep_search", "screen_info", "screen_analyze") else ""
-            print_tool_result(ok, summary, preview)
-            if executor.pending_image and not images_enabled:
+            if is_mcp:
+                ok, summary, detailed = mcp.call_tool(fn_name, fn_args)
+                preview = detailed
+                pending_img = mcp.pending_image
+                mcp.pending_image = None
+            else:
+                ok, summary, detailed = executor.execute(fn_name, fn_args)
+                preview = detailed if fn_name in ("bash", "terminal_session", "web_search", "grep_search", "screen_info", "screen_analyze") else ""
+                pending_img = executor.pending_image
                 executor.pending_image = None
+
+            print_tool_result(ok, summary, preview)
+            if pending_img and not images_enabled:
+                pending_img = None
                 detailed += "\n[Note: Image attachments are currently disabled due to 503/user preference; do not rely on raw pixels.]"
             messages.append({"role": "tool", "tool_call_id": tc["id"], "name": fn_name, "content": detailed})
-            if executor.pending_image:
-                captured_images.append(executor.pending_image)
-                executor.pending_image = None
+            if pending_img:
+                captured_images.append(pending_img)
 
         if captured_images and images_enabled:
             if "vl" not in active_model.lower() and "vision" not in active_model.lower() and active_model not in failed_models:
@@ -718,6 +805,7 @@ def main() -> None:
     parser.add_argument("--resume", metavar="ID_OR_NUM", help="Resume a specific saved conversation")
     parser.add_argument("--sessions", action="store_true", help="List saved conversations and exit")
     parser.add_argument("--stats", action="store_true", help="Show token heatmap & peak usage stats")
+    parser.add_argument("--mcp", action="store_true", help="List local & global MCP server status and exit")
     parser.add_argument("--check", action="store_true", help="Check & install missing packages and show backend report")
     parser.add_argument("--listen", action="store_true", help="Listen on mic for 'nvidia' wake word and open fullscreen terminal")
     parser.add_argument("--service", choices=["install", "uninstall", "status", "logs"], help="Manage boot-time voice wake-word service")
@@ -772,6 +860,13 @@ def main() -> None:
         print_sessions_table(list_sessions(), "")
         return
 
+    if args.mcp:
+        mcp = MCPManager(Path.cwd())
+        mcp.reload()
+        mcp.print_status()
+        mcp.close_all()
+        return
+
     if args.set_key:
         get_api_key(cfg, force_prompt=True)
         if not args.set_model and args.models is None and not args.prompt:
@@ -797,6 +892,12 @@ def main() -> None:
     router = SmartRouter(api_key, args.base_url, tiers)
     args.model = router.resolve_model_name(args.model)
     executor = ToolExecutor(cwd)
+    mcp = MCPManager(cwd)
+    if mcp.configured_count() > 0:
+        sp = Spinner(f"Connecting {mcp.configured_count()} MCP server(s)", hint="")
+        sp.start()
+        mcp.reload()
+        sp.stop()
 
     piped_text = sys.stdin.read().strip() if not sys.stdin.isatty() else ""
     prompt_text = " ".join(args.prompt).strip()
@@ -812,7 +913,7 @@ def main() -> None:
     always_allowed: set[str] = set()
 
     session_id = new_session_id()
-    messages = [{"role": "system", "content": _build_sys_prompt(cwd, perm_mode, images_enabled)}]
+    messages = [{"role": "system", "content": _build_sys_prompt(cwd, perm_mode, images_enabled, mcp.summary_text())}]
     turns = 0
     total_tools = 0
     session_tokens = 0
@@ -827,7 +928,7 @@ def main() -> None:
             if not images_enabled:
                 _strip_all_images(messages, "[image omitted]")
             if messages and messages[0].get("role") == "system":
-                messages[0]["content"] = _build_sys_prompt(cwd, perm_mode, images_enabled)
+                messages[0]["content"] = _build_sys_prompt(cwd, perm_mode, images_enabled, mcp.summary_text())
             turns = loaded.get("turns", 0)
             total_tools = loaded.get("tools_used", 0)
             active_model = loaded.get("model") or active_model
@@ -835,35 +936,36 @@ def main() -> None:
         else:
             print(f"{YELLOW}No matching saved conversation found; starting fresh.{RESET}")
 
-    if full_prompt:
-        used_model, used_tier, used_tools, perm_mode, used_tok, images_enabled = run_agent_turn(
-            api_key=api_key,
-            base_url=args.base_url,
-            router=router,
-            router_mode=router_mode,
-            manual_model=args.model,
-            effort=effort,
-            last_tier=last_tier,
-            messages=messages,
-            executor=executor,
-            user_prompt=full_prompt,
-            temperature=args.temperature,
-            max_tokens=args.max_tokens,
-            stream=not args.no_stream,
-            show_thinking=show_thinking,
-            perm_mode=perm_mode,
-            always_allowed_tools=always_allowed,
-            images_enabled=images_enabled,
-            enable_tools=not args.no_tools,
-        )
-        save_session(session_id, messages, used_model, executor.cwd, turns + 1, total_tools + used_tools)
-        return
-
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    composer = PromptComposer(HISTORY_FILE)
-    print_banner(router_mode, tiers, active_model, cwd, perm_mode, effort, session_id, compute_stats())
-
     try:
+        if full_prompt:
+            used_model, used_tier, used_tools, perm_mode, used_tok, images_enabled = run_agent_turn(
+                api_key=api_key,
+                base_url=args.base_url,
+                router=router,
+                router_mode=router_mode,
+                manual_model=args.model,
+                effort=effort,
+                last_tier=last_tier,
+                messages=messages,
+                executor=executor,
+                mcp=mcp,
+                user_prompt=full_prompt,
+                temperature=args.temperature,
+                max_tokens=args.max_tokens,
+                stream=not args.no_stream,
+                show_thinking=show_thinking,
+                perm_mode=perm_mode,
+                always_allowed_tools=always_allowed,
+                images_enabled=images_enabled,
+                enable_tools=not args.no_tools,
+            )
+            save_session(session_id, messages, used_model, executor.cwd, turns + 1, total_tools + used_tools)
+            return
+
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        composer = PromptComposer(HISTORY_FILE)
+        print_banner(router_mode, tiers, active_model, cwd, perm_mode, effort, session_id, compute_stats(), mcp_summary=mcp.summary_text())
+
         while True:
             cur_stats = compute_stats()
             ui_state = {
@@ -880,7 +982,7 @@ def main() -> None:
                 perm_mode = PERM_MODES[(PERM_MODES.index(perm_mode) + 1) % len(PERM_MODES)]
                 ui_state["perm_mode"] = perm_mode
                 if messages and messages[0].get("role") == "system":
-                    messages[0]["content"] = _build_sys_prompt(executor.cwd, perm_mode, images_enabled)
+                    messages[0]["content"] = _build_sys_prompt(executor.cwd, perm_mode, images_enabled, mcp.summary_text())
 
             try:
                 user_text = composer.read(executor.cwd, ui_state, cycle_mode).strip()
@@ -906,6 +1008,9 @@ def main() -> None:
                     break
                 elif cmd == "/help":
                     print_help()
+                    continue
+                elif cmd == "/mcp":
+                    handle_mcp_command(arg, mcp)
                     continue
                 elif cmd in ("/ui", "/design"):
                     goal = arg or "Inspect the UI files in this directory, fix any CSS/layout/contrast/responsiveness issues, and upgrade visual polish."
@@ -944,6 +1049,7 @@ def main() -> None:
                 elif cmd == "/update":
                     updated, _ = run_update(force=("--force" in arg or "-f" in arg))
                     if updated:
+                        mcp.close_all()
                         if turns > 0:
                             save_session(session_id, messages, active_model, executor.cwd, turns, total_tools)
                             restart_args = [sys.executable, str(REPO_DIR / "nvchat"), "--resume", session_id]
@@ -965,6 +1071,7 @@ def main() -> None:
                             f"  {GRAY}Router Mode  {RESET}{NV_LIME}{router_mode}{RESET}  (effort: {effort})",
                             f"  {GRAY}Active Model {RESET}{NV_GREEN}{active_model}{RESET}",
                             f"  {GRAY}Perm Mode    {RESET}{perm_mode}  {GRAY}Images:{RESET} {'ON' if images_enabled else 'OFF'}",
+                            f"  {GRAY}MCP Servers  {RESET}{mcp.summary_text() or 'none'}",
                             f"  {GRAY}Directory    {RESET}{short_cwd(executor.cwd)}",
                             f"  {GRAY}Session      {RESET}{session_id} · {turns} turns · {fmt_tokens(session_tokens)} tok",
                         ],
@@ -1003,7 +1110,7 @@ def main() -> None:
                         if not images_enabled:
                             _strip_all_images(messages, "[image omitted]")
                         if messages and messages[0].get("role") == "system":
-                            messages[0]["content"] = _build_sys_prompt(executor.cwd, perm_mode, images_enabled)
+                            messages[0]["content"] = _build_sys_prompt(executor.cwd, perm_mode, images_enabled, mcp.summary_text())
                         turns = loaded.get("turns", 0)
                         total_tools = loaded.get("tools_used", 0)
                         active_model = loaded.get("model") or active_model
@@ -1051,7 +1158,7 @@ def main() -> None:
                 elif cmd == "/yolo":
                     perm_mode = "guard" if perm_mode == "auto" else "auto"
                     if messages and messages[0].get("role") == "system":
-                        messages[0]["content"] = _build_sys_prompt(executor.cwd, perm_mode, images_enabled)
+                        messages[0]["content"] = _build_sys_prompt(executor.cwd, perm_mode, images_enabled, mcp.summary_text())
                     print(f"Auto mode: {BOLD}{'ON' if perm_mode == 'auto' else 'OFF'}{RESET}")
                     continue
                 elif cmd == "/think":
@@ -1063,14 +1170,17 @@ def main() -> None:
                         target = executor._resolve(arg)
                         if target.is_dir():
                             executor.cwd = target
-                            messages[0]["content"] = _build_sys_prompt(target, perm_mode, images_enabled)
+                            mcp.reload(target)
+                            messages[0]["content"] = _build_sys_prompt(target, perm_mode, images_enabled, mcp.summary_text())
                             print(f"{NV_GREEN}Changed directory to:{RESET} {target}")
+                            if mcp.servers:
+                                print(f"{DIM}MCP reloaded: {mcp.summary_text()}{RESET}")
                         else:
                             print(f"{RED}Not a directory:{RESET} {target}")
                     continue
                 elif cmd == "/clear":
                     session_id = new_session_id()
-                    messages = [{"role": "system", "content": _build_sys_prompt(executor.cwd, perm_mode, images_enabled)}]
+                    messages = [{"role": "system", "content": _build_sys_prompt(executor.cwd, perm_mode, images_enabled, mcp.summary_text())}]
                     turns = 0
                     total_tools = 0
                     session_tokens = 0
@@ -1092,6 +1202,7 @@ def main() -> None:
                 last_tier=last_tier,
                 messages=messages,
                 executor=executor,
+                mcp=mcp,
                 user_prompt=user_text,
                 temperature=args.temperature,
                 max_tokens=args.max_tokens,
@@ -1109,6 +1220,7 @@ def main() -> None:
             turns += 1
             save_session(session_id, messages, active_model, executor.cwd, turns, total_tools)
     finally:
+        mcp.close_all()
         if turns > 0:
             save_session(session_id, messages, active_model, executor.cwd, turns, total_tools)
             
