@@ -4,6 +4,7 @@ import inspect
 import json
 import os
 import platform
+import re
 import socket
 import subprocess
 import sys
@@ -58,12 +59,7 @@ from .voice import (
 
 EDIT_TOOLS = {"write_file", "edit_file"}
 PERM_MODES = ("guard", "auto-edits", "auto")
-
-VISION_FALLBACK_CANDIDATES = [
-    "mistralai/mistral-large-4-1t-a52b",
-    "google/gemma-3-12b-it",
-    "google/gemma-3-4b-it",
-]
+DISABLE_IMAGES_RE = re.compile(r"\b(stop viewing images|no images|disable images|without images)\b", re.IGNORECASE)
 
 AGENT_SYSTEM_PROMPT = """You are nvchat, a capable autonomous desktop, terminal, and coding AI with direct access to the user's local machine.
 
@@ -76,21 +72,20 @@ PERMISSION MODE ({perm_mode_upper}):
 {perm_guidance}
 
 FULL MACHINE CAPABILITIES:
-- Shell & System (`bash`, `open_terminal`, `terminal_session`): You have full shell access across the whole machine (not limited to cwd). You can inspect hardware, processes, logs, services, packages, git, Docker, scripts, and run multi-step commands or launch persistent tmux/desktop terminal windows.
-- Filesystem (`read_file`, `write_file`, `edit_file`, `list_files`, `grep_search`): You can read, create, edit, and search files anywhere on the machine (using absolute paths or `~/`).
-- Desktop Vision & GUI Control (`screen_capture`, `screen_info`, `screen_analyze`, `mouse_control`, `keyboard_control`): Powered by PyAutoGUI, pynput, and OpenCV. You can see open windows, read the screen, detect UI elements, move the cursor, click, drag, scroll, type UTF-8 text, and press hotkeys.
-- Web & Browser (`web_fetch`, `web_search`, `moli_server`, `browser_open`): Powered by Moli (Rust V8 headless browser) for real JS rendering, Markdown/semantic_tree/screenshot extraction, CDP/WebDriver automation, plus opening URLs in the user's desktop browser.
+- Shell & System (`bash`, `open_terminal`, `terminal_session`): Full shell access across the whole machine (not limited to cwd). Inspect hardware, processes, logs, services, packages, git, Docker, run servers (`localhost`), and launch persistent tmux/desktop terminals.
+- Filesystem (`read_file`, `write_file`, `edit_file`, `list_files`, `grep_search`): Read, create, edit, and search files anywhere on the machine.
+- Desktop Vision & GUI Control (`screen_capture`, `screen_info`, `screen_analyze`, `mouse_control`, `keyboard_control`): Powered by PyAutoGUI, pynput, and OpenCV.
+- Web & Browser (`web_fetch`, `web_search`, `moli_server`, `browser_open`): Powered by Moli (Rust V8 headless browser) for real JS rendering, Markdown/semantic_tree/HTML extraction, plus desktop browser launch.
 
 CRITICAL OPERATING RULES:
-- ACT FIRST: Do not tell the user to run commands or check files for you—run the appropriate tools yourself and report real results.
-- Keep internal thinking SHORT and decisive; never repeat yourself or narrate long plans inside thinking.
+- ACT FIRST: Run tools directly instead of telling the user to run commands.
+- Keep internal thinking SHORT and decisive; never repeat yourself inside thinking.
 - NEVER rewrite huge files from memory when modifying an existing file—use surgical `edit_file` or a short `bash`/Python script.
-- NEVER run `xdotool`, `scrot`, or `import` via `bash`. ALWAYS use `screen_capture`, `screen_analyze`, `mouse_control`, and `keyboard_control` for desktop vision and mouse/keyboard control.
-- ALWAYS call `screen_capture` (with `grid=true` when aiming at small buttons) BEFORE clicking or typing into GUI windows.
-- If image screening is unavailable (HTTP 503), inspect websites via `web_fetch(format='html')` / `'semantic_tree'` and inspect the desktop via `screen_info` + `screen_analyze`."""
+- NEVER run `xdotool`, `scrot`, or `import` via `bash`. Use `screen_capture`, `screen_analyze`, `mouse_control`, and `keyboard_control`.
+- {vision_note}"""
 
 
-def _build_sys_prompt(cwd: Path, perm_mode: str = "guard") -> str:
+def _build_sys_prompt(cwd: Path, perm_mode: str = "guard", images_enabled: bool = True) -> str:
     try:
         username = getpass.getuser()
     except Exception:
@@ -101,21 +96,24 @@ def _build_sys_prompt(cwd: Path, perm_mode: str = "guard") -> str:
 
     if perm_mode == "auto":
         perm_guidance = (
-            "YOLO / AUTO MODE IS ON: Every tool call (bash commands, file writes/edits, "
-            "new terminals, mouse/keyboard actions, browser) executes IMMEDIATELY without "
-            "asking for confirmation. Work autonomously end-to-end and complete tasks directly."
+            "YOLO / AUTO MODE IS ON: Every tool call executes IMMEDIATELY without confirmation. "
+            "Work autonomously end-to-end."
         )
     elif perm_mode == "auto-edits":
         perm_guidance = (
-            "AUTO-EDITS MODE: Read-only tools and file writes/edits run automatically without prompts; "
-            "shell commands and GUI actions ask the user for quick approval. Always invoke tools directly."
+            "AUTO-EDITS MODE: Read-only tools and file writes/edits run automatically; "
+            "commands and GUI actions ask quick approval."
         )
     else:
         perm_guidance = (
-            "GUARD MODE: Read-only tools run automatically; side-effect tools (bash, edits, GUI actions) "
-            "prompt the user for quick [y/a/Y(yolo)] approval. Still invoke tools directly rather than "
-            "telling the user to run commands manually."
+            "GUARD MODE: Read-only tools run automatically; side-effect tools prompt for [y/a/Y(yolo)] approval. "
+            "Invoke tools directly rather than telling the user to run commands."
         )
+
+    if images_enabled:
+        vision_note = "Call `screen_capture` (with `grid=true` for small targets) before clicking GUI windows."
+    else:
+        vision_note = "IMAGE INPUTS ARE DISABLED (use `bash`, `read_file`, `web_fetch(format='html'/'markdown')`, `screen_info`, and `screen_analyze` instead — do NOT request screenshots)."
 
     return AGENT_SYSTEM_PROMPT.format(
         os_name=f"{platform.system()} {platform.release()} ({platform.machine()})",
@@ -126,6 +124,7 @@ def _build_sys_prompt(cwd: Path, perm_mode: str = "guard") -> str:
         cwd=str(cwd),
         perm_mode_upper=perm_mode.upper(),
         perm_guidance=perm_guidance,
+        vision_note=vision_note,
     )
 
 
@@ -136,7 +135,8 @@ def print_help() -> None:
   {NV_MINT}/stats{RESET} or {NV_MINT}/heatmap{RESET}                    Token heatmap & peak Day/Week/Month/Year
   {NV_MINT}/router [auto|fast|smart|vision|heavy|manual]{RESET}  Set routing mode
   {NV_MINT}/effort [low|medium|high]{RESET}              Set reasoning & router effort level
-  {NV_MINT}/voice [install|status|logs|uninstall]{RESET}   Manage boot mic wake-word ('nvchat') service
+  {NV_MINT}/images [on|off]{RESET}                       Toggle image/screenshot attachments
+  {NV_MINT}/voice [install|status|logs|uninstall]{RESET}   Manage boot mic wake-word ('nvidia') service
   {NV_MINT}/status{RESET}                                Show active mode, tiers, folder & tokens
   {NV_MINT}/doctor{RESET}                                Check PyAutoGUI, pynput, OpenCV, Moli, Vosk & system tools
   {NV_MINT}/diff{RESET}                                  Show git status & diff summary
@@ -147,7 +147,7 @@ def print_help() -> None:
   {NV_MINT}/delete <num|id>{RESET}                       Delete a saved conversation
   {NV_MINT}/save [file.md]{RESET}                        Export conversation to Markdown
   {NV_MINT}/models [filter]{RESET}                       List live build.nvidia.com models
-  {NV_MINT}/model <id>{RESET}                            Switch manual model
+  {NV_MINT}/model <id>{RESET}                            Switch manual model (auto-resolves short names)
   {NV_MINT}/yolo{RESET}                                  Toggle auto mode (approve all tools)
   {NV_MINT}/think{RESET}                                 Toggle reasoning traces
   {NV_MINT}/cd <path>{RESET}                             Change working directory
@@ -166,7 +166,7 @@ def print_help() -> None:
     )
 
 
-def expand_at_mentions(raw_prompt: str, executor: ToolExecutor) -> tuple[str, list[dict], list[str]]:
+def expand_at_mentions(raw_prompt: str, executor: ToolExecutor, images_enabled: bool = True) -> tuple[str, list[dict], list[str]]:
     notes: list[str] = []
     images: list[dict] = []
     attachments: list[str] = []
@@ -180,6 +180,9 @@ def expand_at_mentions(raw_prompt: str, executor: ToolExecutor) -> tuple[str, li
             continue
 
         if low == "@screen":
+            if not images_enabled:
+                notes.append("@screen skipped (images are off; use /images on)")
+                continue
             ok, summary, _ = executor.execute("screen_capture", {"grid": True})
             if ok and executor.pending_image:
                 images.append(executor.pending_image)
@@ -260,21 +263,6 @@ def prune_old_screenshots(messages: list[dict], keep_latest: int = 2) -> None:
         messages[idx]["content"] = "\n".join(p for p in parts if p)
 
 
-def _pick_vision_fallback(api_key: str, base_url: str, tried: set[str]) -> str | None:
-    try:
-        live = set(fetch_models(api_key, base_url))
-    except Exception:
-        live = set()
-    for cand in VISION_FALLBACK_CANDIDATES:
-        if cand not in tried and (not live or cand in live):
-            return cand
-    for m in sorted(live):
-        low = m.lower()
-        if m not in tried and ("vl" in low or "vision" in low):
-            return m
-    return None
-
-
 def run_agent_turn(
     api_key: str,
     base_url: str,
@@ -292,13 +280,21 @@ def run_agent_turn(
     show_thinking: bool,
     perm_mode: str,
     always_allowed_tools: set[str],
+    images_enabled: bool = True,
     enable_tools: bool = True,
-) -> tuple[str, str, int, str, int]:
+) -> tuple[str, str, int, str, int, bool]:
+    if DISABLE_IMAGES_RE.search(user_prompt):
+        images_enabled = False
+        _strip_all_images(messages, "[image omitted per user request]")
+
+    if not images_enabled:
+        _strip_all_images(messages, "[image omitted; image mode disabled]")
+
     if messages and messages[0].get("role") == "system":
-        messages[0]["content"] = _build_sys_prompt(executor.cwd, perm_mode)
+        messages[0]["content"] = _build_sys_prompt(executor.cwd, perm_mode, images_enabled)
 
     turn_start_len = len(messages)
-    expanded_prompt, pre_images, at_notes = expand_at_mentions(user_prompt, executor)
+    expanded_prompt, pre_images, at_notes = expand_at_mentions(user_prompt, executor, images_enabled=images_enabled)
     for n in at_notes:
         print(f"{DIM}  📎 {n}{RESET}")
 
@@ -312,6 +308,7 @@ def run_agent_turn(
         last_tier=last_tier,
         has_history=len(messages) > 2,
         attached_chars=len(expanded_prompt) - len(user_prompt),
+        images_enabled=images_enabled,
     )
     spinner.stop()
     print_route_badge(decision.tier, decision.model, decision.reason, decision.latency_ms)
@@ -324,10 +321,9 @@ def run_agent_turn(
             clean_prompt = clean_prompt.strip()[len(prefix):]
             break
 
-    if pre_images:
-        if "vl" not in active_model.lower() and "vision" not in active_model.lower():
-            active_model = router.tiers["vision"]
-            used_tier = "vision"
+    if pre_images and images_enabled:
+        active_model = router.resolve_live_tier("vision")
+        used_tier = "vision"
         content_blocks: list[dict] = [{"type": "text", "text": clean_prompt or "Describe what is on my screen."}]
         for img in pre_images:
             content_blocks.append({"type": "image_url", "image_url": {"url": img["url"]}})
@@ -340,10 +336,12 @@ def run_agent_turn(
 
     tools_executed = 0
     turn_tokens = 0
-    tried_vision_models: set[str] = set()
-    retried_once_503 = False
+    failed_models: set[str] = set()
+    tried_503_vision = 0
+    error_retries = 0
     retried_empty = False
     force_direct = False
+    step_tools_enabled = enable_tools
     step_spinner = Spinner("Thinking", hint="Shift+Q to stop")
     supports_cancel = "cancel_event" in inspect.signature(chat_completion).parameters
 
@@ -394,7 +392,7 @@ def run_agent_turn(
                     base_url=base_url,
                     model=active_model,
                     messages=messages,
-                    tools=TOOL_DEFINITIONS if enable_tools else None,
+                    tools=TOOL_DEFINITIONS if step_tools_enabled else None,
                     temperature=temperature,
                     max_tokens=step_max_tokens,
                     stream=stream,
@@ -427,7 +425,7 @@ def run_agent_turn(
                 md.finish()
                 print(f"\n{YELLOW}[Interrupted]{RESET}\n")
             del messages[turn_start_len:]
-            return active_model, used_tier, tools_executed, perm_mode, turn_tokens
+            return active_model, used_tier, tools_executed, perm_mode, turn_tokens, images_enabled
 
         if cancel_ev.is_set():
             with print_lock:
@@ -437,7 +435,7 @@ def run_agent_turn(
                 md.finish()
                 print(f"\n{YELLOW}◆ Stopped by user (Shift+Q){RESET}\n")
             del messages[turn_start_len:]
-            return active_model, used_tier, tools_executed, perm_mode, turn_tokens
+            return active_model, used_tier, tools_executed, perm_mode, turn_tokens, images_enabled
 
         if err_box:
             with print_lock:
@@ -446,39 +444,72 @@ def run_agent_turn(
                     print(f"\n{GRAY}╰───────────────────────────────────────────────{RESET}")
             err_msg = str(err_box[0])
             low_err = err_msg.lower()
+            error_retries += 1
 
+            if error_retries > 4:
+                print(f"{RED}Error (max retries reached):{RESET} {err_msg}")
+                del messages[turn_start_len:]
+                return active_model, used_tier, tools_executed, perm_mode, turn_tokens, images_enabled
+
+            # 1) NVIDIA 503 / image safety screening outage
             if any(code in low_err for code in ("http 503", "http 502", "http 504", "safety screening")):
                 if _has_active_images(messages):
-                    tried_vision_models.add(active_model)
-                    alt = _pick_vision_fallback(api_key, base_url, tried_vision_models)
-                    if alt and len(tried_vision_models) <= 2:
-                        print(f"{YELLOW}NVIDIA image screener returned 503 on {short_model(active_model)}; trying {short_model(alt)}...{RESET}")
-                        active_model = alt
-                        continue
+                    failed_models.add(active_model)
+                    tried_503_vision += 1
+                    if tried_503_vision <= 1:
+                        alt = router.resolve_live_tier("vision", exclude=failed_models)
+                        if alt not in failed_models:
+                            print(f"{YELLOW}NVIDIA image screener returned 503 on {short_model(active_model)}; trying {short_model(alt)}...{RESET}")
+                            active_model = alt
+                            continue
+                    # Screener is down across models -> strip images permanently & switch back to smart text/tools
                     _strip_all_images(
                         messages,
-                        "[Image omitted because NVIDIA NIM content safety screening returned HTTP 503. Continue using text/HTML/semantic_tree/screen_info/screen_analyze instead.]",
+                        "[Image omitted: NVIDIA NIM content safety screening returned HTTP 503. Continue using bash, read_file, web_fetch(format='html'/'markdown'), screen_info, and screen_analyze instead.]",
                     )
-                    print(f"{YELLOW}NVIDIA image safety screening is temporarily down (503) — continuing with text/DOM/OpenCV tools...{RESET}")
-                    active_model = router.tiers["smart"]
-                    continue
-                if not retried_once_503:
-                    retried_once_503 = True
-                    print(f"{YELLOW}Transient {err_msg}; retrying in 1.5s...{RESET}")
-                    time.sleep(1.5)
+                    images_enabled = False
+                    if messages and messages[0].get("role") == "system":
+                        messages[0]["content"] = _build_sys_prompt(executor.cwd, perm_mode, images_enabled=False)
+                    print(f"{YELLOW}NVIDIA image screener is down (503) — disabled images and continuing with text/DOM/bash tools...{RESET}")
+                    active_model = router.resolve_live_tier("smart", exclude=failed_models - {router.tiers["smart"]})
+                    used_tier = "smart"
+                    step_tools_enabled = enable_tools
                     continue
 
-            if enable_tools and ("tool" in low_err or "404" in low_err or "image" in low_err) and active_model != router.tiers["vision"]:
-                print(f"{YELLOW}Switching to {short_model(router.tiers['vision'])} for compatibility...{RESET}")
-                active_model = router.tiers["vision"]
-                used_tier = "vision"
+                print(f"{YELLOW}Transient {err_msg}; retrying in 1.2s...{RESET}")
+                time.sleep(1.2)
                 continue
+
+            # 2) Model doesn't support tool calling -> disable tools for this vision-read or fall back to a non-failed model
+            if step_tools_enabled and ("tool" in low_err or "function" in low_err):
+                if _has_active_images(messages):
+                    print(f"{YELLOW}{short_model(active_model)} doesn't support tools with images; retrying image step without tools...{RESET}")
+                    step_tools_enabled = False
+                    continue
+                failed_models.add(active_model)
+                alt = router.resolve_live_tier("smart", exclude=failed_models)
+                if alt not in failed_models:
+                    print(f"{YELLOW}{short_model(active_model)} rejected tools; switching to {short_model(alt)}...{RESET}")
+                    active_model = alt
+                    continue
+
+            # 3) Model EOL (410) or not found (404) -> pick a live fallback that hasn't failed
+            if any(code in low_err for code in ("http 410", "http 404", "end of life", "not found", "does not exist")):
+                failed_models.add(active_model)
+                fallback_tier = used_tier if used_tier in ("fast", "smart", "heavy", "vision") else "smart"
+                alt = router.resolve_live_tier(fallback_tier, exclude=failed_models)
+                if alt not in failed_models:
+                    print(f"{YELLOW}{short_model(active_model)} unavailable ({err_msg.split(':')[0]}); falling back to {short_model(alt)}...{RESET}")
+                    active_model = alt
+                    step_tools_enabled = enable_tools
+                    continue
 
             print(f"{RED}Error:{RESET} {err_msg}")
             del messages[turn_start_len:]
-            return active_model, used_tier, tools_executed, perm_mode, turn_tokens
+            return active_model, used_tier, tools_executed, perm_mode, turn_tokens, images_enabled
 
         res = result_box["res"]
+        step_tools_enabled = enable_tools  # restore tools after any single-step toolless image read
         with print_lock:
             step_spinner.stop()
             if thinking_started:
@@ -505,14 +536,14 @@ def run_agent_turn(
                 continue
             print(f"{RED}Model returned an empty response (finish_reason={finish_reason or 'unknown'}). Try /effort high or rephrasing.{RESET}\n")
             del messages[turn_start_len:]
-            return active_model, used_tier, tools_executed, perm_mode, turn_tokens
+            return active_model, used_tier, tools_executed, perm_mode, turn_tokens, images_enabled
 
         if not tool_calls:
             messages.append({"role": "assistant", "content": content})
             if finish_reason == "length":
                 print(f"\n{YELLOW}⚠ Response hit max_tokens ({step_max_tokens}). Type 'continue' or set /effort high for longer replies.{RESET}")
             print(f"{DIM}  ↳ +{fmt_tokens(turn_tokens)} tok{RESET}\n")
-            return active_model, used_tier, tools_executed, perm_mode, turn_tokens
+            return active_model, used_tier, tools_executed, perm_mode, turn_tokens, images_enabled
 
         messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
         if content:
@@ -554,7 +585,7 @@ def run_agent_turn(
                     perm_mode = "auto"
                     approved = True
                     if messages and messages[0].get("role") == "system":
-                        messages[0]["content"] = _build_sys_prompt(executor.cwd, perm_mode)
+                        messages[0]["content"] = _build_sys_prompt(executor.cwd, perm_mode, images_enabled)
                 elif choice == "always_tool":
                     always_allowed_tools.add(fn_name)
                     approved = True
@@ -570,16 +601,21 @@ def run_agent_turn(
             ok, summary, detailed = executor.execute(fn_name, fn_args)
             preview = detailed if fn_name in ("bash", "terminal_session", "web_search", "grep_search", "screen_info", "screen_analyze") else ""
             print_tool_result(ok, summary, preview)
+            if executor.pending_image and not images_enabled:
+                executor.pending_image = None
+                detailed += "\n[Note: Image attachments are currently disabled due to 503/user preference; do not rely on raw pixels.]"
             messages.append({"role": "tool", "tool_call_id": tc["id"], "name": fn_name, "content": detailed})
             if executor.pending_image:
                 captured_images.append(executor.pending_image)
                 executor.pending_image = None
 
-        if captured_images:
-            if active_model != router.tiers["vision"] and "vl" not in active_model.lower() and "vision" not in active_model.lower():
-                active_model = router.tiers["vision"]
-                used_tier = "vision"
-                print(f"{DIM}👁 Switched to vision model -> {short_model(active_model)}{RESET}")
+        if captured_images and images_enabled:
+            if "vl" not in active_model.lower() and "vision" not in active_model.lower() and active_model not in failed_models:
+                cand_v = router.resolve_live_tier("vision", exclude=failed_models)
+                if cand_v not in failed_models:
+                    active_model = cand_v
+                    used_tier = "vision"
+                    print(f"{DIM}👁 Switched to vision model -> {short_model(active_model)}{RESET}")
             for img in captured_images:
                 w, h = img.get("width", 0), img.get("height", 0)
                 dim_note = f" ({w}x{h} px)" if w and h else ""
@@ -595,7 +631,7 @@ def run_agent_turn(
         print()
 
     print(f"{YELLOW}Reached max tool steps (20) for this turn.{RESET}")
-    return active_model, used_tier, tools_executed, perm_mode, turn_tokens
+    return active_model, used_tier, tools_executed, perm_mode, turn_tokens, images_enabled
 
 
 def export_markdown(path_str: str, messages: list[dict]) -> None:
@@ -626,10 +662,11 @@ def compact_history(api_key: str, base_url: str, router: SmartRouter, messages: 
     spinner = Spinner("Compacting conversation", hint="")
     spinner.start()
     try:
+        fast_m = router.resolve_live_tier("fast")
         res = chat_completion(
             api_key=api_key,
             base_url=base_url,
-            model=router.tiers["fast"],
+            model=fast_m,
             messages=[
                 {"role": "system", "content": "Summarize the following conversation history concisely, preserving key files, decisions, commands, and facts."},
                 {"role": "user", "content": text_dump[:10000]},
@@ -640,7 +677,7 @@ def compact_history(api_key: str, base_url: str, router: SmartRouter, messages: 
             enable_thinking=False,
         )
         u = res.get("usage") or {}
-        record_usage(router.tiers["fast"], int(u.get("prompt_tokens", 0)), int(u.get("completion_tokens", 0)), int(u.get("total_tokens", 0)))
+        record_usage(fast_m, int(u.get("prompt_tokens", 0)), int(u.get("completion_tokens", 0)), int(u.get("total_tokens", 0)))
         summary = res["content"].strip()
         spinner.stop()
         print(f"{NV_GREEN}Compacted {len(middle)} messages into summary.{RESET}")
@@ -666,11 +703,12 @@ def main() -> None:
     parser.add_argument("--sessions", action="store_true", help="List saved conversations and exit")
     parser.add_argument("--stats", action="store_true", help="Show token heatmap & peak usage stats")
     parser.add_argument("--check", action="store_true", help="Check & install missing packages and show backend report")
-    parser.add_argument("--listen", action="store_true", help="Listen on mic for 'nvchat' wake word and open fullscreen terminal")
+    parser.add_argument("--listen", action="store_true", help="Listen on mic for 'nvidia' wake word and open fullscreen terminal")
     parser.add_argument("--service", choices=["install", "uninstall", "status", "logs"], help="Manage boot-time voice wake-word service")
     parser.add_argument("--update", action="store_true", help="Update nvchat from GitHub and install missing packages")
     parser.add_argument("--force", action="store_true", help="Force update (stashes local repo edits)")
     parser.add_argument("--yolo", action="store_true", help="Start in auto mode (approve all tools)")
+    parser.add_argument("--no-images", action="store_true", help="Disable image/screenshot attachments")
     parser.add_argument("--no-tools", action="store_true", help="Disable agentic tool calling")
     parser.add_argument("--no-think", action="store_true", help="Disable thinking/reasoning traces")
     parser.add_argument("--no-stream", action="store_true", help="Disable SSE streaming")
@@ -741,6 +779,7 @@ def main() -> None:
     api_key = get_api_key(cfg, required=True)
     cwd = Path.cwd()
     router = SmartRouter(api_key, args.base_url, tiers)
+    args.model = router.resolve_model_name(args.model)
     executor = ToolExecutor(cwd)
 
     piped_text = sys.stdin.read().strip() if not sys.stdin.isatty() else ""
@@ -750,13 +789,14 @@ def main() -> None:
     router_mode = "manual" if ("-m" in sys.argv or "--model" in sys.argv) and "--router" not in sys.argv else args.router
     effort = args.effort
     show_thinking = not args.no_think
+    images_enabled = not args.no_images
     perm_mode = "auto" if args.yolo else cfg.get("perm_mode", "guard")
     if perm_mode not in PERM_MODES:
         perm_mode = "guard"
     always_allowed: set[str] = set()
 
     session_id = new_session_id()
-    messages = [{"role": "system", "content": _build_sys_prompt(cwd, perm_mode)}]
+    messages = [{"role": "system", "content": _build_sys_prompt(cwd, perm_mode, images_enabled)}]
     turns = 0
     total_tools = 0
     session_tokens = 0
@@ -768,8 +808,10 @@ def main() -> None:
         if loaded:
             session_id = loaded["id"]
             messages = loaded.get("messages") or messages
+            if not images_enabled:
+                _strip_all_images(messages, "[image omitted]")
             if messages and messages[0].get("role") == "system":
-                messages[0]["content"] = _build_sys_prompt(cwd, perm_mode)
+                messages[0]["content"] = _build_sys_prompt(cwd, perm_mode, images_enabled)
             turns = loaded.get("turns", 0)
             total_tools = loaded.get("tools_used", 0)
             active_model = loaded.get("model") or active_model
@@ -778,7 +820,7 @@ def main() -> None:
             print(f"{YELLOW}No matching saved conversation found; starting fresh.{RESET}")
 
     if full_prompt:
-        used_model, used_tier, used_tools, perm_mode, used_tok = run_agent_turn(
+        used_model, used_tier, used_tools, perm_mode, used_tok, images_enabled = run_agent_turn(
             api_key=api_key,
             base_url=args.base_url,
             router=router,
@@ -795,6 +837,7 @@ def main() -> None:
             show_thinking=show_thinking,
             perm_mode=perm_mode,
             always_allowed_tools=always_allowed,
+            images_enabled=images_enabled,
             enable_tools=not args.no_tools,
         )
         save_session(session_id, messages, used_model, executor.cwd, turns + 1, total_tools + used_tools)
@@ -821,7 +864,7 @@ def main() -> None:
                 perm_mode = PERM_MODES[(PERM_MODES.index(perm_mode) + 1) % len(PERM_MODES)]
                 ui_state["perm_mode"] = perm_mode
                 if messages and messages[0].get("role") == "system":
-                    messages[0]["content"] = _build_sys_prompt(executor.cwd, perm_mode)
+                    messages[0]["content"] = _build_sys_prompt(executor.cwd, perm_mode, images_enabled)
 
             try:
                 user_text = composer.read(executor.cwd, ui_state, cycle_mode).strip()
@@ -844,6 +887,16 @@ def main() -> None:
                     break
                 elif cmd == "/help":
                     print_help()
+                elif cmd == "/images":
+                    if arg.lower() in ("on", "true", "1"):
+                        images_enabled = True
+                        print(f"{NV_GREEN}Image/screenshot mode:{RESET} ON")
+                    elif arg.lower() in ("off", "false", "0"):
+                        images_enabled = False
+                        _strip_all_images(messages, "[image omitted]")
+                        print(f"{YELLOW}Image/screenshot mode:{RESET} OFF (stripped cached images)")
+                    else:
+                        print(f"Image/screenshot mode: {BOLD}{'ON' if images_enabled else 'OFF'}{RESET} (usage: /images on|off)")
                 elif cmd == "/voice":
                     sub = arg.lower()
                     if sub == "install":
@@ -881,7 +934,7 @@ def main() -> None:
                             f"{NV_GREEN}{BOLD}nvchat Status{RESET}",
                             f"  {GRAY}Router Mode  {RESET}{NV_LIME}{router_mode}{RESET}  (effort: {effort})",
                             f"  {GRAY}Active Model {RESET}{NV_GREEN}{active_model}{RESET}",
-                            f"  {GRAY}Perm Mode    {RESET}{perm_mode}",
+                            f"  {GRAY}Perm Mode    {RESET}{perm_mode}  {GRAY}Images:{RESET} {'ON' if images_enabled else 'OFF'}",
                             f"  {GRAY}Directory    {RESET}{short_cwd(executor.cwd)}",
                             f"  {GRAY}Session      {RESET}{session_id} · {turns} turns · {fmt_tokens(session_tokens)} tok",
                         ],
@@ -912,8 +965,10 @@ def main() -> None:
                     else:
                         session_id = loaded["id"]
                         messages = loaded.get("messages") or messages
+                        if not images_enabled:
+                            _strip_all_images(messages, "[image omitted]")
                         if messages and messages[0].get("role") == "system":
-                            messages[0]["content"] = _build_sys_prompt(executor.cwd, perm_mode)
+                            messages[0]["content"] = _build_sys_prompt(executor.cwd, perm_mode, images_enabled)
                         turns = loaded.get("turns", 0)
                         total_tools = loaded.get("tools_used", 0)
                         active_model = loaded.get("model") or active_model
@@ -927,7 +982,10 @@ def main() -> None:
                 elif cmd == "/save":
                     export_markdown(arg, messages)
                 elif cmd == "/router":
-                    if arg in ("auto", "fast", "smart", "vision", "heavy", "manual"):
+                    if arg == "refresh":
+                        router.get_live_models(refresh=True)
+                        print(f"{NV_GREEN}Refreshed live NVIDIA NIM model catalog.{RESET}")
+                    elif arg in ("auto", "fast", "smart", "vision", "heavy", "manual"):
                         router_mode = arg
                         print(f"{NV_GREEN}Router mode:{RESET} {router_mode}")
                     else:
@@ -944,14 +1002,15 @@ def main() -> None:
                     if not arg:
                         print(f"Active model: {NV_GREEN}{active_model}{RESET}")
                     else:
-                        args.model = arg
-                        active_model = arg
+                        resolved = router.resolve_model_name(arg)
+                        args.model = resolved
+                        active_model = resolved
                         router_mode = "manual"
-                        print(f"{NV_GREEN}Switched to manual model:{RESET} {arg}")
+                        print(f"{NV_GREEN}Switched to manual model:{RESET} {resolved}")
                 elif cmd == "/yolo":
                     perm_mode = "guard" if perm_mode == "auto" else "auto"
                     if messages and messages[0].get("role") == "system":
-                        messages[0]["content"] = _build_sys_prompt(executor.cwd, perm_mode)
+                        messages[0]["content"] = _build_sys_prompt(executor.cwd, perm_mode, images_enabled)
                     print(f"Auto mode: {BOLD}{'ON' if perm_mode == 'auto' else 'OFF'}{RESET}")
                 elif cmd == "/think":
                     show_thinking = not show_thinking
@@ -961,13 +1020,13 @@ def main() -> None:
                         target = executor._resolve(arg)
                         if target.is_dir():
                             executor.cwd = target
-                            messages[0]["content"] = _build_sys_prompt(target, perm_mode)
+                            messages[0]["content"] = _build_sys_prompt(target, perm_mode, images_enabled)
                             print(f"{NV_GREEN}Changed directory to:{RESET} {target}")
                         else:
                             print(f"{RED}Not a directory:{RESET} {target}")
                 elif cmd == "/clear":
                     session_id = new_session_id()
-                    messages = [{"role": "system", "content": _build_sys_prompt(executor.cwd, perm_mode)}]
+                    messages = [{"role": "system", "content": _build_sys_prompt(executor.cwd, perm_mode, images_enabled)}]
                     turns = 0
                     total_tools = 0
                     session_tokens = 0
@@ -978,7 +1037,7 @@ def main() -> None:
                 continue
 
             print()
-            used_model, used_tier, used_tools, perm_mode, turn_tok = run_agent_turn(
+            used_model, used_tier, used_tools, perm_mode, turn_tok, images_enabled = run_agent_turn(
                 api_key=api_key,
                 base_url=args.base_url,
                 router=router,
@@ -995,6 +1054,7 @@ def main() -> None:
                 show_thinking=show_thinking,
                 perm_mode=perm_mode,
                 always_allowed_tools=always_allowed,
+                images_enabled=images_enabled,
                 enable_tools=not args.no_tools,
             )
             active_model = used_model
