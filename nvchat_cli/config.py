@@ -12,6 +12,7 @@ DEFAULT_TIERS = {
     "smart": "nvidia/nemotron-3.5-super-vl-120b-a12b",
     "vision": "nvidia/nemotron-3.5-super-vl-120b-a12b",
     "heavy": "mistralai/mistral-large-4-1t-a52b",
+    "ui": "mistralai/mistral-large-4-1t-a52b",
 }
 
 TIER_FALLBACKS = {
@@ -43,6 +44,12 @@ TIER_FALLBACKS = {
         "qwen/qwen4-35b-a3b",
         "nvidia/nemotron-3-ultra-550b-a55b",
         "deepseek-ai/deepseek-v4-pro",
+        "moonshotai/kimi-k3.1-pro",
+    ],
+    "ui": [
+        "mistralai/mistral-large-4-1t-a52b",
+        "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        "qwen/qwen4-35b-a3b",
         "moonshotai/kimi-k3.1-pro",
     ],
 }
