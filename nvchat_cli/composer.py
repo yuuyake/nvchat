@@ -24,8 +24,9 @@ from .usage import fmt_tokens
 IGNORE_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".mypy_cache"}
 
 SLASH_COMMANDS = [
+    ("/ui", "Audit & improve UI, CSS, layout, or components with top design model"),
     ("/stats", "Show NVIDIA green token heatmap & peak Day/Week/Month/Year"),
-    ("/router", "Set routing mode: auto | fast | smart | vision | heavy | manual"),
+    ("/router", "Set routing mode: auto | fast | smart | ui | vision | heavy | manual"),
     ("/effort", "Set thinking/routing effort: low | medium | high"),
     ("/images", "Toggle image/screenshot mode: on | off"),
     ("/voice", "Manage boot mic wake-word service: install | status | logs | uninstall"),
@@ -48,6 +49,7 @@ SLASH_COMMANDS = [
 ]
 
 AT_BUILTINS = [
+    ("@ui", "Route this prompt to UI/UX design & frontend tier (mistral-large-4)"),
     ("@fast", "Route this prompt to fast tier (lightning-30b)"),
     ("@smart", "Route this prompt to smart coding/tools tier (super-vl-120b)"),
     ("@vision", "Route this prompt to desktop vision tier (super-vl-120b)"),
@@ -161,7 +163,7 @@ class PromptComposer:
             logic_lines = buf.split("\n")
             prompt_rows: list[str] = []
             if not buf:
-                placeholder = f"{DARK_GRAY}Try \"look at my screen\" or /help{RESET}"
+                placeholder = f"{DARK_GRAY}Try \"look at my screen\" or /ui or /help{RESET}"
                 prompt_rows.append(f"{NV_GREEN}{BOLD}❯{RESET} {placeholder}")
             else:
                 for i, ln in enumerate(logic_lines):
@@ -364,3 +366,4 @@ class PromptComposer:
                     render()
         finally:
             termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+            
