@@ -11,7 +11,7 @@ DEFAULT_TIERS = {
     "fast": "nvidia/nemotron-3.5-lightning-30b-a3b",
     "smart": "nvidia/nemotron-3.5-super-vl-120b-a12b",
     "vision": "nvidia/nemotron-3.5-super-vl-120b-a12b",
-    "heavy": "moonshotai/kimi-k3.1-pro",
+    "heavy": "mistralai/mistral-large-4-1t-a52b",
 }
 
 TIER_FALLBACKS = {
@@ -26,26 +26,24 @@ TIER_FALLBACKS = {
     ],
     "smart": [
         "nvidia/nemotron-3.5-super-vl-120b-a12b",
-        "qwen/qwen4-35b-a3b",
-        "moonshotai/kimi-k3.1-pro",
         "mistralai/mistral-large-4-1t-a52b",
+        "qwen/qwen4-35b-a3b",
         "nvidia/nemotron-3.5-lightning-30b-a3b",
     ],
     "vision": [
         "nvidia/nemotron-3.5-super-vl-120b-a12b",
-        "qwen/qwen4-35b-a3b",
-        "moonshotai/kimi-k3.1-pro",
         "mistralai/mistral-large-4-1t-a52b",
+        "qwen/qwen4-35b-a3b",
         "google/gemma-3-12b-it",
         "google/gemma-3-4b-it",
     ],
     "heavy": [
-        "moonshotai/kimi-k3.1-pro",
-        "nvidia/nemotron-3-ultra-550b-a55b",
-        "deepseek-ai/deepseek-v4-pro",
-        "qwen/qwen4-35b-a3b",
         "mistralai/mistral-large-4-1t-a52b",
         "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        "qwen/qwen4-35b-a3b",
+        "nvidia/nemotron-3-ultra-550b-a55b",
+        "deepseek-ai/deepseek-v4-pro",
+        "moonshotai/kimi-k3.1-pro",
     ],
 }
 
