@@ -59,6 +59,7 @@ from .voice import (
 
 EDIT_TOOLS = {"write_file", "edit_file"}
 PERM_MODES = ("guard", "auto-edits", "auto")
+MAX_TOOL_STEPS = 64
 DISABLE_IMAGES_RE = re.compile(r"\b(stop viewing images|no images|disable images|without images)\b", re.IGNORECASE)
 
 AGENT_SYSTEM_PROMPT = """You are nvchat, a capable autonomous desktop, terminal, and coding AI with direct access to the user's local machine.
@@ -345,7 +346,7 @@ def run_agent_turn(
     step_spinner = Spinner("Thinking", hint="Shift+Q to stop")
     supports_cancel = "cancel_event" in inspect.signature(chat_completion).parameters
 
-    for _step in range(20):
+    for _step in range(MAX_TOOL_STEPS):
         prune_old_screenshots(messages, keep_latest=2)
         step_thinking = False if force_direct else eff_thinking
         step_max_tokens = max(eff_max_tokens, 16384) if force_direct else eff_max_tokens
@@ -451,9 +452,9 @@ def run_agent_turn(
                 del messages[turn_start_len:]
                 return active_model, used_tier, tools_executed, perm_mode, turn_tokens, images_enabled
 
-            # 1) NVIDIA 503 / image safety screening outage
-            if any(code in low_err for code in ("http 503", "http 502", "http 504", "safety screening")):
-                if _has_active_images(messages):
+            # 1) NVIDIA 503 / 502 / 504 / timeout / safety screening outages
+            if any(code in low_err for code in ("http 503", "http 502", "http 504", "safety screening", "timed out", "timeout")):
+                if _has_active_images(messages) and ("503" in low_err or "safety screening" in low_err):
                     failed_models.add(active_model)
                     tried_503_vision += 1
                     if tried_503_vision <= 1:
@@ -462,7 +463,6 @@ def run_agent_turn(
                             print(f"{YELLOW}NVIDIA image screener returned 503 on {short_model(active_model)}; trying {short_model(alt)}...{RESET}")
                             active_model = alt
                             continue
-                    # Screener is down across models -> strip images permanently & switch back to smart text/tools
                     _strip_all_images(
                         messages,
                         "[Image omitted: NVIDIA NIM content safety screening returned HTTP 503. Continue using bash, read_file, web_fetch(format='html'/'markdown'), screen_info, and screen_analyze instead.]",
@@ -476,11 +476,21 @@ def run_agent_turn(
                     step_tools_enabled = enable_tools
                     continue
 
+                # Model stalled / timed out -> fail over to faster live model
+                failed_models.add(active_model)
+                alt = router.resolve_live_tier("smart", exclude=failed_models)
+                if alt not in failed_models:
+                    print(f"{YELLOW}{short_model(active_model)} stalled ({err_msg}); failing over to {short_model(alt)}...{RESET}")
+                    active_model = alt
+                    used_tier = "smart"
+                    step_tools_enabled = enable_tools
+                    continue
+
                 print(f"{YELLOW}Transient {err_msg}; retrying in 1.2s...{RESET}")
                 time.sleep(1.2)
                 continue
 
-            # 2) Model doesn't support tool calling -> disable tools for this vision-read or fall back to a non-failed model
+            # 2) Model doesn't support tool calling
             if step_tools_enabled and ("tool" in low_err or "function" in low_err):
                 if _has_active_images(messages):
                     print(f"{YELLOW}{short_model(active_model)} doesn't support tools with images; retrying image step without tools...{RESET}")
@@ -493,7 +503,7 @@ def run_agent_turn(
                     active_model = alt
                     continue
 
-            # 3) Model EOL (410) or not found (404) -> pick a live fallback that hasn't failed
+            # 3) Model EOL (410) or not found (404)
             if any(code in low_err for code in ("http 410", "http 404", "end of life", "not found", "does not exist")):
                 failed_models.add(active_model)
                 fallback_tier = used_tier if used_tier in ("fast", "smart", "heavy", "vision") else "smart"
@@ -509,7 +519,7 @@ def run_agent_turn(
             return active_model, used_tier, tools_executed, perm_mode, turn_tokens, images_enabled
 
         res = result_box["res"]
-        step_tools_enabled = enable_tools  # restore tools after any single-step toolless image read
+        step_tools_enabled = enable_tools
         with print_lock:
             step_spinner.stop()
             if thinking_started:
@@ -630,7 +640,7 @@ def run_agent_turn(
                 )
         print()
 
-    print(f"{YELLOW}Reached max tool steps (20) for this turn.{RESET}")
+    print(f"{YELLOW}Reached max tool steps ({MAX_TOOL_STEPS}) for this turn.{RESET}")
     return active_model, used_tier, tools_executed, perm_mode, turn_tokens, images_enabled
 
 
