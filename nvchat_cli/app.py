@@ -23,6 +23,7 @@ from .mcp import MCPManager
 from .router import SmartRouter
 from .skills import SkillManager
 from .storage import delete_session, list_sessions, load_session, new_session_id, save_session
+from .subagents import SUBAGENT_TOOL_DEF, execute_subagents
 from .tools import READ_ONLY_TOOLS, TOOL_DEFINITIONS, ToolExecutor
 from .ui import (
     BOLD,
@@ -85,6 +86,7 @@ PERMISSION MODE ({perm_mode_upper}):
 {perm_guidance}
 
 FULL MACHINE & INTERNET CAPABILITIES:
+- Parallel Subagents (`spawn_subagents`): Summon up to 6 parallel subagents across build.nvidia.com models (`fast`, `smart`, `ui`, `heavy`, or specific model IDs) to inspect files, search the web, check system state, or draft parts concurrently and finish large tasks much faster!
 - Internet & APIs (`web_search`, `web_fetch`, `http_request`, `download_file`, `moli_server`, `browser_open`): Search the live internet, render JS/SPAs via Moli (Markdown/semantic_tree/HTML/screenshots), call any REST/JSON/HTTP API (`GET/POST/PUT/PATCH/DELETE`), download files straight to disk, run CDP/WebDriver automation, or open URLs in the desktop browser.
 - Shell & System (`bash`, `open_terminal`, `terminal_session`, `system_info`): Full shell access anywhere on the machine (`cwd` & `background=True` for servers/daemons), plus deep hardware/CPU/RAM/disk/battery/GPU/port/process/service inspection.
 - Desktop Control (`app_control`, `clipboard`, `notify`, `screen_capture`, `screen_info`, `screen_analyze`, `mouse_control`, `keyboard_control`): Launch/focus/close desktop apps, read/write the clipboard, send notifications, and control mouse/keyboard via PyAutoGUI, pynput, and OpenCV.
@@ -93,6 +95,7 @@ FULL MACHINE & INTERNET CAPABILITIES:
 
 CRITICAL OPERATING RULES:
 - ACT FIRST: Run tools directly instead of telling the user to run commands or check websites manually.
+- Use `spawn_subagents` (default `tier='fast'`, `read_only=true`) whenever a task has 2+ independent searches, module inspections, or research tracks to speed up execution.
 - Keep internal thinking SHORT and decisive; never repeat yourself inside thinking.
 - NEVER rewrite huge files from memory when modifying an existing file—use surgical `edit_file` or a short `bash`/Python script.
 - NEVER run `xdotool`, `scrot`, or `import` via `bash`. Use `screen_capture`, `screen_analyze`, `mouse_control`, `keyboard_control`, and `app_control`.
@@ -183,7 +186,7 @@ def print_help() -> None:
   {NV_MINT}@<filepath>{RESET}                            Attach a local file directly into prompt
   {NV_MINT}@url:<https://...>{RESET}                     Fetch & attach webpage text (via Moli) into prompt
 
-{DIM}Shortcuts: Shift+Tab cycles guard -> auto-edits -> auto mode | Shift+Q stops AI thinking/streaming.{RESET}
+{DIM}Shortcuts: Shift+Tab cycles guard -> auto-edits -> auto mode | Shift+Q stops AI & subagents.{RESET}
 """
     )
 
@@ -256,7 +259,6 @@ def handle_mcp_command(arg: str, mcp: MCPManager) -> None:
 
 
 def handle_skills_command(arg: str, skills_mgr: SkillManager) -> tuple[dict | None, str]:
-    """Returns (skill_to_run, extra_prompt) if /skills run was invoked, else (None, '')."""
     if not arg or arg.strip() == "list":
         skills_mgr.print_skills()
         return None, ""
@@ -360,7 +362,6 @@ def handle_skills_command(arg: str, skills_mgr: SkillManager) -> tuple[dict | No
             return None, ""
         return sk, " ".join(rest[1:]).strip()
 
-    # Allow `/skills <name> [prompt]` shorthand
     sk = skills_mgr.get(sub)
     if sk:
         return sk, " ".join(rest).strip()
@@ -569,7 +570,7 @@ def run_agent_turn(
     eff_thinking = False if eff_effort == "low" else show_thinking
     eff_max_tokens = 4096 if eff_effort == "low" else (16384 if eff_effort == "high" else max(max_tokens, 8192))
 
-    all_tools = TOOL_DEFINITIONS + mcp.get_tool_definitions()
+    all_tools = TOOL_DEFINITIONS + [SUBAGENT_TOOL_DEF] + mcp.get_tool_definitions()
     tools_executed = 0
     turn_tokens = 0
     failed_models: set[str] = set()
@@ -801,6 +802,41 @@ def run_agent_turn(
                 fn_args = {"raw": raw_args}
 
             print(format_tool_header(fn_name, fn_args))
+
+            if fn_name == "spawn_subagents":
+                sub_tasks = fn_args.get("tasks") or []
+                needs_rw = any(not bool(t.get("read_only", True)) for t in sub_tasks if isinstance(t, dict))
+                approved = (not needs_rw) or (perm_mode == "auto") or ("spawn_subagents" in always_allowed_tools)
+                if not approved:
+                    choice = ask_permission(f"spawn_subagents with write/bash access ({len(sub_tasks)} tasks)")
+                    if choice == "yolo":
+                        perm_mode = "auto"
+                        approved = True
+                        if messages and messages[0].get("role") == "system":
+                            messages[0]["content"] = _build_sys_prompt(executor.cwd, perm_mode, images_enabled, mcp.summary_text())
+                    elif choice == "always_tool":
+                        always_allowed_tools.add("spawn_subagents")
+                        approved = True
+                    elif choice == "yes":
+                        approved = True
+
+                if not approved:
+                    # Downgrade to read_only if user denied rw access
+                    for t in sub_tasks:
+                        if isinstance(t, dict):
+                            t["read_only"] = True
+                tools_executed += 1
+                _ok, _summary, detailed, sub_tok = execute_subagents(
+                    tasks=sub_tasks,
+                    max_parallel=int(fn_args.get("max_parallel", 4)),
+                    api_key=api_key,
+                    base_url=base_url,
+                    router=router,
+                    cwd=executor.cwd,
+                )
+                turn_tokens += sub_tok
+                messages.append({"role": "tool", "tool_call_id": tc["id"], "name": fn_name, "content": detailed})
+                continue
 
             if fn_name == "edit_file" and "path" in fn_args and "old_text" in fn_args and "new_text" in fn_args:
                 p = executor._resolve(fn_args["path"])
