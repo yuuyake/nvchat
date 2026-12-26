@@ -1,5 +1,3 @@
-cd ~/nvchat
-cat << 'EOF' > nvchat_cli/ui.py
 import difflib
 import os
 import re
@@ -477,6 +475,13 @@ def format_tool_header(name: str, args: dict) -> str:
             preview = preview[:57] + "…"
         return f"{NV_LIME}●{RESET} {BOLD}{display_name}{RESET}{GRAY}({preview}){RESET}"
 
+    if name == "spawn_subagents":
+        t_list = args.get("tasks") or []
+        names = ", ".join(str(t.get("name") or f"#{i+1}") for i, t in enumerate(t_list[:4]))
+        if len(t_list) > 4:
+            names += f", +{len(t_list) - 4}"
+        return f"{NV_LIME}●{RESET} {BOLD}spawn_subagents{RESET}{GRAY}({len(t_list)} agents: {names}){RESET}"
+
     if name == "http_request":
         preview = f"{args.get('method', 'GET')} {args.get('url', '')}"
     elif name == "download_file":
@@ -662,4 +667,3 @@ class StreamMarkdownPrinter:
             self._in_code = False
         if self._started:
             sys.stdout.flush()
-EOF
