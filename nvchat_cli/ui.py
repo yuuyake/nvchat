@@ -39,6 +39,7 @@ BG_CODE = "\033[48;5;235m" if IS_TTY else ""
 BG_SEL = "\033[48;5;22m" if IS_TTY else ""
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+FENCE = "`" * 3
 
 NVIDIA_ASCII_LOGO = [
     r"                            `/............................................\`",
@@ -192,7 +193,7 @@ def _mini_spark_heatmap(daily: dict, days: int = 14) -> str:
     return "".join(cells)
 
 
-def print_banner(router_mode: str, tiers: dict[str, str], active_model: str, cwd: Path, perm_mode: str, effort: str, session_id: str, stats: dict, mcp_summary: str = "") -> None:
+def print_banner(router_mode: str, tiers: dict[str, str], active_model: str, cwd: Path, perm_mode: str, effort: str, session_id: str, stats: dict, mcp_summary: str = "", skills_count: int = 0) -> None:
     branch = get_git_branch(cwd)
     loc = short_cwd(cwd) + (f" ({branch})" if branch else "")
 
@@ -207,16 +208,21 @@ def print_banner(router_mode: str, tiers: dict[str, str], active_model: str, cwd
     today_t = fmt_tokens(stats.get("today_tokens", 0))
     peak_d = fmt_tokens(stats.get("peak_day", ("—", 0))[1])
     streak = stats.get("streak", 0)
-    mcp_txt = f" · mcp:{mcp_summary}" if mcp_summary else ""
+    extra = []
+    if mcp_summary:
+        extra.append(f"mcp:{mcp_summary}")
+    if skills_count:
+        extra.append(f"skills:{skills_count}")
+    extra_txt = (" · " + " · ".join(extra)) if extra else ""
 
     info_lines = [
         f"{BOLD}{WHITE}nvchat{RESET} {NV_MINT}v{__version__}{RESET} {YELLOW}[BETA]{RESET} {GRAY}· NVIDIA NIM{RESET}",
         f"{GRAY}{route_label}{RESET}",
         f"{GRAY}{loc}{RESET}",
-        f"{DARK_GRAY}build.nvidia.com · session {session_id}{mcp_txt}{RESET}",
+        f"{DARK_GRAY}build.nvidia.com · session {session_id}{extra_txt}{RESET}",
         "",
         f"{GRAY}Tokens:{RESET} {spark} {GRAY}today {NV_GREEN}{today_t}{RESET} · {GRAY}peak/day {NV_LIME}{peak_d}{RESET} · {GRAY}streak {WHITE}{streak}d{RESET}",
-        f"{DARK_GRAY}effort:{effort} · mode:{perm_mode} · /ui · /mcp · /stats · Shift+Q stop AI{RESET}",
+        f"{DARK_GRAY}effort:{effort} · mode:{perm_mode} · /skills · /mcp · /ui · /stats · Shift+Q stop AI{RESET}",
     ]
 
     w = full_term_width()
@@ -469,7 +475,19 @@ def format_tool_header(name: str, args: dict) -> str:
             preview = preview[:57] + "…"
         return f"{NV_LIME}●{RESET} {BOLD}{display_name}{RESET}{GRAY}({preview}){RESET}"
 
-    if name == "screen_capture":
+    if name == "http_request":
+        preview = f"{args.get('method', 'GET')} {args.get('url', '')}"
+    elif name == "download_file":
+        preview = f"{args.get('url', '')} -> {args.get('dest', '.')}"
+    elif name == "system_info":
+        preview = args.get("section", "all")
+    elif name == "clipboard":
+        preview = f"{args.get('action', 'get')}"
+    elif name == "notify":
+        preview = args.get("title", "")
+    elif name == "app_control":
+        preview = f"{args.get('action', '')}: {args.get('target', '')}"
+    elif name == "screen_capture":
         flags = []
         if args.get("grid"):
             flags.append("grid")
@@ -612,7 +630,7 @@ class StreamMarkdownPrinter:
 
     def _emit_line(self, line: str) -> None:
         stripped = line.strip()
-        if stripped.startswith("```"):
+        if stripped.startswith(FENCE):
             if not self._in_code:
                 self._in_code = True
                 lang = stripped[3:].strip() or "code"
@@ -641,5 +659,39 @@ class StreamMarkdownPrinter:
             print(f"{NV_FOREST}└{'─' * 50}{RESET}")
             self._in_code = False
         if self._started:
-            sys.stdout.flush()
-            
+            sys.stdout.flush()import difflib
+import os
+import re
+import select
+import shutil
+import subprocess
+import sys
+import termios
+import threading
+import time
+import tty
+from datetime import date, timedelta
+from pathlib import Path
+
+from . import __version__
+from .usage import fmt_tokens
+
+IS_TTY = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+RESET = "\033[0m" if IS_TTY else ""
+BOLD = "\033[1m" if IS_TTY else ""
+DIM = "\033[2m" if IS_TTY else ""
+
+# NVIDIA Green signature palette
+NV_GREEN = "\033[38;5;118m" if IS_TTY else ""
+NV_LIME = "\033[38;5;154m" if IS_TTY else ""
+NV_EMERALD = "\033[38;5;40m" if IS_TTY else ""
+NV_MINT = "\033[38;5;114m" if IS_TTY else ""
+NV_FOREST = "\033[38;5;28m" if IS_TTY else ""
+NV_DEEP = "\033[38;5;22m" if IS_TTY else ""
+
+CYAN = "\033[38;5;81m" if IS_TTY else ""
+YELLOW = "\033[38;5;221m" if IS_TTY else ""
+RED = "\033[38;5;203m" if IS_TTY else ""
+GRAY = "\033[38;5;244m" if IS_TTY else ""
+DARK_GRAY = "\033[38;5;238m" if IS_TTY else ""
