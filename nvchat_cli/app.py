@@ -21,6 +21,7 @@ from .config import BASE_URL, CONFIG_DIR, HISTORY_FILE, get_api_key, get_tiers, 
 from .deps import ensure_dependencies, print_doctor_report
 from .mcp import MCPManager
 from .router import SmartRouter
+from .skills import SkillManager
 from .storage import delete_session, list_sessions, load_session, new_session_id, save_session
 from .tools import READ_ONLY_TOOLS, TOOL_DEFINITIONS, ToolExecutor
 from .ui import (
@@ -73,7 +74,7 @@ Instructions:
 3. Apply clean, high-craft surgical edits (`edit_file` / `write_file`) preserving existing functionality while visibly upgrading visual polish and usability.
 4. Verify your changes (e.g. check HTML/CSS references or test localhost if running) and summarize what improved."""
 
-AGENT_SYSTEM_PROMPT = """You are nvchat, a capable autonomous desktop, terminal, and coding AI with direct access to the user's local machine.
+AGENT_SYSTEM_PROMPT = """You are nvchat, a capable autonomous desktop, terminal, internet, and coding AI with full direct access to the user's local machine.
 
 MACHINE & ENVIRONMENT:
 - System: {os_name} | Host: {hostname} | User: {username} | Home: {home_dir}
@@ -83,18 +84,18 @@ MACHINE & ENVIRONMENT:
 PERMISSION MODE ({perm_mode_upper}):
 {perm_guidance}
 
-FULL MACHINE CAPABILITIES:
-- Shell & System (`bash`, `open_terminal`, `terminal_session`): Full shell access across the whole machine (not limited to cwd). Inspect hardware, processes, logs, services, packages, git, Docker, run servers (`localhost`), and launch persistent tmux/desktop terminals.
+FULL MACHINE & INTERNET CAPABILITIES:
+- Internet & APIs (`web_search`, `web_fetch`, `http_request`, `download_file`, `moli_server`, `browser_open`): Search the live internet, render JS/SPAs via Moli (Markdown/semantic_tree/HTML/screenshots), call any REST/JSON/HTTP API (`GET/POST/PUT/PATCH/DELETE`), download files straight to disk, run CDP/WebDriver automation, or open URLs in the desktop browser.
+- Shell & System (`bash`, `open_terminal`, `terminal_session`, `system_info`): Full shell access anywhere on the machine (`cwd` & `background=True` for servers/daemons), plus deep hardware/CPU/RAM/disk/battery/GPU/port/process/service inspection.
+- Desktop Control (`app_control`, `clipboard`, `notify`, `screen_capture`, `screen_info`, `screen_analyze`, `mouse_control`, `keyboard_control`): Launch/focus/close desktop apps, read/write the clipboard, send notifications, and control mouse/keyboard via PyAutoGUI, pynput, and OpenCV.
 - Filesystem (`read_file`, `write_file`, `edit_file`, `list_files`, `grep_search`): Read, create, edit, and search files anywhere on the machine.
-- Desktop Vision & GUI Control (`screen_capture`, `screen_info`, `screen_analyze`, `mouse_control`, `keyboard_control`): Powered by PyAutoGUI, pynput, and OpenCV.
-- Web & Browser (`web_fetch`, `web_search`, `moli_server`, `browser_open`): Powered by Moli (Rust V8 headless browser) for real JS rendering, Markdown/semantic_tree/HTML extraction, plus desktop browser launch.
 - MCP Servers: {mcp_note}
 
 CRITICAL OPERATING RULES:
-- ACT FIRST: Run tools directly instead of telling the user to run commands.
+- ACT FIRST: Run tools directly instead of telling the user to run commands or check websites manually.
 - Keep internal thinking SHORT and decisive; never repeat yourself inside thinking.
 - NEVER rewrite huge files from memory when modifying an existing file—use surgical `edit_file` or a short `bash`/Python script.
-- NEVER run `xdotool`, `scrot`, or `import` via `bash`. Use `screen_capture`, `screen_analyze`, `mouse_control`, and `keyboard_control`.
+- NEVER run `xdotool`, `scrot`, or `import` via `bash`. Use `screen_capture`, `screen_analyze`, `mouse_control`, `keyboard_control`, and `app_control`.
 - {vision_note}"""
 
 
@@ -110,12 +111,12 @@ def _build_sys_prompt(cwd: Path, perm_mode: str = "guard", images_enabled: bool 
     if perm_mode == "auto":
         perm_guidance = (
             "YOLO / AUTO MODE IS ON: Every tool call executes IMMEDIATELY without confirmation. "
-            "Work autonomously end-to-end."
+            "Work autonomously end-to-end across the machine and internet."
         )
     elif perm_mode == "auto-edits":
         perm_guidance = (
             "AUTO-EDITS MODE: Read-only tools and file writes/edits run automatically; "
-            "commands and GUI actions ask quick approval."
+            "commands, HTTP requests, and GUI actions ask quick approval."
         )
     else:
         perm_guidance = (
@@ -126,7 +127,7 @@ def _build_sys_prompt(cwd: Path, perm_mode: str = "guard", images_enabled: bool 
     vision_note = (
         "Call `screen_capture` (with `grid=true` for small targets) before clicking GUI windows."
         if images_enabled
-        else "IMAGE INPUTS ARE DISABLED (use `bash`, `read_file`, `web_fetch(format='html'/'markdown')`, `screen_info`, and `screen_analyze` instead — do NOT request screenshots)."
+        else "IMAGE INPUTS ARE DISABLED (use `bash`, `read_file`, `http_request`, `web_fetch(format='html'/'markdown')`, `system_info`, and `screen_analyze` instead — do NOT request screenshots)."
     )
     mcp_note = f"Connected ({mcp_summary}); call `mcp__*` tools whenever relevant." if mcp_summary else "None currently connected."
 
@@ -148,6 +149,8 @@ def print_help() -> None:
     print(
         f"""
 {NV_GREEN}{BOLD}Slash Commands (type / for live autocomplete):{RESET}
+  {NV_MINT}/skills [make|import|export|show|run|rm]{RESET} Manage local & global reusable skills
+  {NV_MINT}/skill <name> [prompt]{RESET}                 Run a saved skill immediately
   {NV_MINT}/ui [file|url|goal]{RESET}                    Audit & improve UI, CSS & layout using top design model
   {NV_MINT}/mcp [add|remove|tools|reload|...]{RESET}     Manage local & global MCP servers
   {NV_MINT}/stats{RESET} or {NV_MINT}/heatmap{RESET}                    Token heatmap & peak Day/Week/Month/Year
@@ -173,6 +176,7 @@ def print_help() -> None:
   {NV_MINT}/exit{RESET} or {NV_MINT}Ctrl+D{RESET}                        Quit
 
 {NV_GREEN}{BOLD}@ Commands (type @ for live autocomplete):{RESET}
+  {NV_MINT}@skill:<name>{RESET}                          Attach & run a saved skill
   {NV_MINT}@ui{RESET} / {NV_MINT}@fast{RESET} / {NV_MINT}@smart{RESET} / {NV_MINT}@vision{RESET} / {NV_MINT}@heavy{RESET}  Force a tier for this message
   {NV_MINT}@screen{RESET}                                Auto-capture & attach desktop screenshot
   {NV_MINT}@git{RESET}                                   Attach git status & diff into prompt
@@ -251,10 +255,133 @@ def handle_mcp_command(arg: str, mcp: MCPManager) -> None:
         )
 
 
-def expand_at_mentions(raw_prompt: str, executor: ToolExecutor, images_enabled: bool = True) -> tuple[str, list[dict], list[str]]:
+def handle_skills_command(arg: str, skills_mgr: SkillManager) -> tuple[dict | None, str]:
+    """Returns (skill_to_run, extra_prompt) if /skills run was invoked, else (None, '')."""
+    if not arg or arg.strip() == "list":
+        skills_mgr.print_skills()
+        return None, ""
+
+    try:
+        parts = shlex.split(arg)
+    except ValueError as e:
+        print(f"{RED}Invalid syntax:{RESET} {e}")
+        return None, ""
+
+    sub = parts[0].lower()
+    rest = parts[1:]
+
+    if sub in ("make", "create", "new"):
+        local = False
+        cleaned: list[str] = []
+        for p in rest:
+            if p in ("--local", "-l"):
+                local = True
+            elif p in ("--global", "-g"):
+                local = False
+            else:
+                cleaned.append(p)
+        if len(cleaned) >= 2:
+            out = skills_mgr.create_skill(cleaned[0], " ".join(cleaned[1:]), local=local)
+            print(f"{NV_GREEN}✓ Created skill '{cleaned[0]}' -> {out}{RESET}")
+        else:
+            skills_mgr.make_interactive(cleaned[0] if cleaned else "", local=local)
+        return None, ""
+
+    if sub == "import":
+        local = False
+        custom_name = ""
+        src_parts: list[str] = []
+        i = 0
+        while i < len(rest):
+            if rest[i] in ("--local", "-l"):
+                local = True
+            elif rest[i] in ("--global", "-g"):
+                local = False
+            elif rest[i] in ("--name", "-n") and i + 1 < len(rest):
+                custom_name = rest[i + 1]
+                i += 1
+            else:
+                src_parts.append(rest[i])
+            i += 1
+        if not src_parts:
+            print(f"{YELLOW}Usage: /skills import <file_or_url> [--local] [--name <name>]{RESET}")
+            return None, ""
+        try:
+            sk = skills_mgr.import_skill(src_parts[0], local=local, custom_name=custom_name)
+            print(f"{NV_GREEN}✓ Imported {sk['scope']} skill '{sk['name']}' -> {sk['path']}{RESET}")
+        except Exception as e:
+            print(f"{RED}Import failed:{RESET} {e}")
+        return None, ""
+
+    if sub == "export":
+        if not rest:
+            print(f"{YELLOW}Usage: /skills export <name> [output_file.md|.json]{RESET}")
+            return None, ""
+        try:
+            out = skills_mgr.export_skill(rest[0], rest[1] if len(rest) > 1 else "")
+            print(f"{NV_GREEN}✓ Exported skill '{rest[0]}' -> {out}{RESET}")
+        except Exception as e:
+            print(f"{RED}Export failed:{RESET} {e}")
+        return None, ""
+
+    if sub == "show":
+        if not rest:
+            print(f"{YELLOW}Usage: /skills show <name>{RESET}")
+        else:
+            skills_mgr.show_skill(rest[0])
+        return None, ""
+
+    if sub in ("remove", "rm", "delete"):
+        local: bool | None = None
+        cleaned = []
+        for p in rest:
+            if p in ("--local", "-l"):
+                local = True
+            elif p in ("--global", "-g"):
+                local = False
+            else:
+                cleaned.append(p)
+        if not cleaned:
+            print(f"{YELLOW}Usage: /skills remove [--local|--global] <name>{RESET}")
+            return None, ""
+        if skills_mgr.remove_skill(cleaned[0], local=local):
+            print(f"{NV_GREEN}✓ Removed skill '{cleaned[0]}'{RESET}")
+        else:
+            print(f"{RED}Skill '{cleaned[0]}' not found.{RESET}")
+        return None, ""
+
+    if sub == "run":
+        if not rest:
+            print(f"{YELLOW}Usage: /skills run <name> [prompt]{RESET}")
+            return None, ""
+        sk = skills_mgr.get(rest[0])
+        if not sk:
+            print(f"{RED}Skill '{rest[0]}' not found.{RESET} Use /skills to list.")
+            return None, ""
+        return sk, " ".join(rest[1:]).strip()
+
+    # Allow `/skills <name> [prompt]` shorthand
+    sk = skills_mgr.get(sub)
+    if sk:
+        return sk, " ".join(rest).strip()
+
+    print(
+        f"{YELLOW}Skills commands:{RESET} /skills | /skills make [name] [--local] | /skills import <path|url> [--local] | "
+        f"/skills export <name> [out] | /skills show <name> | /skills run <name> [prompt] | /skills remove <name>"
+    )
+    return None, ""
+
+
+def expand_at_mentions(
+    raw_prompt: str,
+    executor: ToolExecutor,
+    skills_mgr: SkillManager | None = None,
+    images_enabled: bool = True,
+) -> tuple[str, list[dict], list[str], dict | None]:
     notes: list[str] = []
     images: list[dict] = []
     attachments: list[str] = []
+    matched_skill: dict | None = None
     tokens = raw_prompt.split()
     kept_tokens: list[str] = []
 
@@ -262,6 +389,17 @@ def expand_at_mentions(raw_prompt: str, executor: ToolExecutor, images_enabled: 
         low = tok.lower()
         if low in ("@fast", "@smart", "@vision", "@heavy", "@ui"):
             kept_tokens.append(tok)
+            continue
+
+        if low.startswith("@skill:") and skills_mgr is not None:
+            sk_name = tok[7:].strip()
+            sk = skills_mgr.get(sk_name)
+            if sk:
+                matched_skill = sk
+                attachments.append(f'<skill name="{sk["name"]}">\n{sk["instructions"]}\n</skill>')
+                notes.append(f"@skill:{sk['name']} ({sk['scope']})")
+            else:
+                notes.append(f"@skill:{sk_name} not found")
             continue
 
         if low == "@screen":
@@ -313,7 +451,7 @@ def expand_at_mentions(raw_prompt: str, executor: ToolExecutor, images_enabled: 
     text_prompt = " ".join(kept_tokens).strip()
     if attachments:
         text_prompt = (text_prompt + "\n\n" if text_prompt else "") + "\n\n".join(attachments)
-    return text_prompt, images, notes
+    return text_prompt, images, notes, matched_skill
 
 
 def _strip_all_images(messages: list[dict], note: str = "[image omitted]") -> bool:
@@ -359,6 +497,7 @@ def run_agent_turn(
     messages: list[dict],
     executor: ToolExecutor,
     mcp: MCPManager,
+    skills_mgr: SkillManager,
     user_prompt: str,
     temperature: float,
     max_tokens: int,
@@ -380,17 +519,27 @@ def run_agent_turn(
         messages[0]["content"] = _build_sys_prompt(executor.cwd, perm_mode, images_enabled, mcp.summary_text())
 
     turn_start_len = len(messages)
-    expanded_prompt, pre_images, at_notes = expand_at_mentions(user_prompt, executor, images_enabled=images_enabled)
+    expanded_prompt, pre_images, at_notes, at_skill = expand_at_mentions(
+        user_prompt, executor, skills_mgr=skills_mgr, images_enabled=images_enabled
+    )
     for n in at_notes:
         print(f"{DIM}  📎 {n}{RESET}")
+
+    eff_router_mode = router_mode
+    eff_effort = effort
+    if at_skill:
+        if router_mode == "auto" and at_skill.get("tier") not in ("", "auto"):
+            eff_router_mode = at_skill["tier"]
+        if at_skill.get("effort") in ("low", "medium", "high"):
+            eff_effort = at_skill["effort"]
 
     spinner = Spinner("Routing", hint="")
     spinner.start()
     decision = router.route(
         user_prompt,
-        router_mode,
+        eff_router_mode,
         manual_model,
-        effort=effort,
+        effort=eff_effort,
         last_tier=last_tier,
         has_history=len(messages) > 2,
         attached_chars=len(expanded_prompt) - len(user_prompt),
@@ -417,8 +566,8 @@ def run_agent_turn(
     else:
         messages.append({"role": "user", "content": clean_prompt})
 
-    eff_thinking = False if effort == "low" else show_thinking
-    eff_max_tokens = 4096 if effort == "low" else (16384 if effort == "high" else max(max_tokens, 8192))
+    eff_thinking = False if eff_effort == "low" else show_thinking
+    eff_max_tokens = 4096 if eff_effort == "low" else (16384 if eff_effort == "high" else max(max_tokens, 8192))
 
     all_tools = TOOL_DEFINITIONS + mcp.get_tool_definitions()
     tools_executed = 0
@@ -550,7 +699,7 @@ def run_agent_turn(
                             continue
                     _strip_all_images(
                         messages,
-                        "[Image omitted: NVIDIA NIM content safety screening returned HTTP 503. Continue using bash, read_file, web_fetch(format='html'/'markdown'), screen_info, and screen_analyze instead.]",
+                        "[Image omitted: NVIDIA NIM content safety screening returned HTTP 503. Continue using bash, read_file, http_request, web_fetch(format='html'/'markdown'), system_info, and screen_analyze instead.]",
                     )
                     images_enabled = False
                     if messages and messages[0].get("role") == "system":
@@ -674,7 +823,7 @@ def run_agent_turn(
                 or (fn_name in always_allowed_tools)
             )
             if not approved:
-                desc = fn_args.get("command") or fn_args.get("url") or fn_args.get("path") or fn_args.get("keys") or fn_args.get("text") or fn_name
+                desc = fn_args.get("command") or fn_args.get("url") or fn_args.get("path") or fn_args.get("keys") or fn_args.get("text") or fn_args.get("target") or fn_name
                 choice = ask_permission(f"{fn_name}: {str(desc)[:70]}")
                 if choice == "yolo":
                     perm_mode = "auto"
@@ -700,7 +849,7 @@ def run_agent_turn(
                 mcp.pending_image = None
             else:
                 ok, summary, detailed = executor.execute(fn_name, fn_args)
-                preview = detailed if fn_name in ("bash", "terminal_session", "web_search", "grep_search", "screen_info", "screen_analyze") else ""
+                preview = detailed if fn_name in ("bash", "terminal_session", "web_search", "grep_search", "screen_info", "screen_analyze", "system_info", "http_request", "app_control", "clipboard") else ""
                 pending_img = executor.pending_image
                 executor.pending_image = None
 
@@ -806,6 +955,7 @@ def main() -> None:
     parser.add_argument("--sessions", action="store_true", help="List saved conversations and exit")
     parser.add_argument("--stats", action="store_true", help="Show token heatmap & peak usage stats")
     parser.add_argument("--mcp", action="store_true", help="List local & global MCP server status and exit")
+    parser.add_argument("--skills", action="store_true", help="List local & global saved skills and exit")
     parser.add_argument("--check", action="store_true", help="Check & install missing packages and show backend report")
     parser.add_argument("--listen", action="store_true", help="Listen on mic for 'nvidia' wake word and open fullscreen terminal")
     parser.add_argument("--service", choices=["install", "uninstall", "status", "logs"], help="Manage boot-time voice wake-word service")
@@ -860,6 +1010,10 @@ def main() -> None:
         print_sessions_table(list_sessions(), "")
         return
 
+    if args.skills:
+        SkillManager(Path.cwd()).print_skills()
+        return
+
     if args.mcp:
         mcp = MCPManager(Path.cwd())
         mcp.reload()
@@ -892,6 +1046,7 @@ def main() -> None:
     router = SmartRouter(api_key, args.base_url, tiers)
     args.model = router.resolve_model_name(args.model)
     executor = ToolExecutor(cwd)
+    skills_mgr = SkillManager(cwd)
     mcp = MCPManager(cwd)
     if mcp.configured_count() > 0:
         sp = Spinner(f"Connecting {mcp.configured_count()} MCP server(s)", hint="")
@@ -949,6 +1104,7 @@ def main() -> None:
                 messages=messages,
                 executor=executor,
                 mcp=mcp,
+                skills_mgr=skills_mgr,
                 user_prompt=full_prompt,
                 temperature=args.temperature,
                 max_tokens=args.max_tokens,
@@ -964,7 +1120,18 @@ def main() -> None:
 
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         composer = PromptComposer(HISTORY_FILE)
-        print_banner(router_mode, tiers, active_model, cwd, perm_mode, effort, session_id, compute_stats(), mcp_summary=mcp.summary_text())
+        print_banner(
+            router_mode,
+            tiers,
+            active_model,
+            cwd,
+            perm_mode,
+            effort,
+            session_id,
+            compute_stats(),
+            mcp_summary=mcp.summary_text(),
+            skills_count=len(skills_mgr.list_skills()),
+        )
 
         while True:
             cur_stats = compute_stats()
@@ -1012,6 +1179,22 @@ def main() -> None:
                 elif cmd == "/mcp":
                     handle_mcp_command(arg, mcp)
                     continue
+                elif cmd == "/skills":
+                    sk_run, sk_extra = handle_skills_command(arg, skills_mgr)
+                    if not sk_run:
+                        continue
+                    user_text = f"@skill:{sk_run['name']} {sk_extra}".strip()
+                elif cmd == "/skill":
+                    sp_parts = arg.split(maxsplit=1)
+                    if not sp_parts:
+                        skills_mgr.print_skills()
+                        continue
+                    sk = skills_mgr.get(sp_parts[0])
+                    if not sk:
+                        print(f"{RED}Skill '{sp_parts[0]}' not found.{RESET} Use /skills to list.")
+                        continue
+                    extra = sp_parts[1].strip() if len(sp_parts) > 1 else "Apply this skill to the current directory/task."
+                    user_text = f"@skill:{sk['name']} {extra}".strip()
                 elif cmd in ("/ui", "/design"):
                     goal = arg or "Inspect the UI files in this directory, fix any CSS/layout/contrast/responsiveness issues, and upgrade visual polish."
                     user_text = UI_IMPROVE_TEMPLATE.format(goal=goal)
@@ -1071,7 +1254,7 @@ def main() -> None:
                             f"  {GRAY}Router Mode  {RESET}{NV_LIME}{router_mode}{RESET}  (effort: {effort})",
                             f"  {GRAY}Active Model {RESET}{NV_GREEN}{active_model}{RESET}",
                             f"  {GRAY}Perm Mode    {RESET}{perm_mode}  {GRAY}Images:{RESET} {'ON' if images_enabled else 'OFF'}",
-                            f"  {GRAY}MCP Servers  {RESET}{mcp.summary_text() or 'none'}",
+                            f"  {GRAY}MCP / Skills {RESET}{mcp.summary_text() or 'none'} · {len(skills_mgr.list_skills())} skills",
                             f"  {GRAY}Directory    {RESET}{short_cwd(executor.cwd)}",
                             f"  {GRAY}Session      {RESET}{session_id} · {turns} turns · {fmt_tokens(session_tokens)} tok",
                         ],
@@ -1170,6 +1353,7 @@ def main() -> None:
                         target = executor._resolve(arg)
                         if target.is_dir():
                             executor.cwd = target
+                            skills_mgr.cwd = target
                             mcp.reload(target)
                             messages[0]["content"] = _build_sys_prompt(target, perm_mode, images_enabled, mcp.summary_text())
                             print(f"{NV_GREEN}Changed directory to:{RESET} {target}")
@@ -1203,6 +1387,7 @@ def main() -> None:
                 messages=messages,
                 executor=executor,
                 mcp=mcp,
+                skills_mgr=skills_mgr,
                 user_prompt=user_text,
                 temperature=args.temperature,
                 max_tokens=args.max_tokens,
@@ -1223,4 +1408,3 @@ def main() -> None:
         mcp.close_all()
         if turns > 0:
             save_session(session_id, messages, active_model, executor.cwd, turns, total_tools)
-            
