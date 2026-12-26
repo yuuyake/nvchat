@@ -47,14 +47,11 @@ def run_update(force: bool = False) -> tuple[bool, str]:
             print(f"{YELLOW}Local uncommitted changes detected in {REPO_DIR}:{RESET}")
             for line in status.stdout.strip().splitlines()[:10]:
                 print(f"  {DIM}{line}{RESET}")
-            print(f"\nRun {NV_LIME}/update --force{RESET} (or {NV_LIME}nvchat --update --force{RESET}) to stash local edits and update.")
+            print(f"\nRun {NV_LIME}/update --force{RESET} (or {NV_LIME}nvchat --update --force{RESET}) to reset and update.")
             return False, "dirty working tree"
         stash = _git(["stash", "push", "-u", "-m", "nvchat-pre-update"])
-        if stash.returncode != 0:
-            err = stash.stderr.strip() or "Could not stash local changes."
-            print(f"{RED}{err}{RESET}")
-            return False, err
-        print(f"{DIM}Stashed local changes before updating.{RESET}")
+        if stash.returncode == 0:
+            print(f"{DIM}Stashed local changes before updating.{RESET}")
 
     spinner = Spinner("Checking GitHub for updates", hint="")
     spinner.start()
@@ -88,8 +85,17 @@ def run_update(force: bool = False) -> tuple[bool, str]:
     pull = _git(["pull", "--ff-only", "origin", branch], timeout=45)
     if pull.returncode != 0:
         err = pull.stderr.strip() or pull.stdout.strip() or "git pull failed."
-        print(f"{RED}Pull failed:{RESET} {err}")
-        return False, err
+        if force:
+            print(f"{YELLOW}Branches diverged; hard-resetting to {upstream} (--force)...{RESET}")
+            reset = _git(["reset", "--hard", upstream], timeout=30)
+            if reset.returncode != 0:
+                r_err = reset.stderr.strip() or "git reset failed."
+                print(f"{RED}Reset failed:{RESET} {r_err}")
+                return False, r_err
+        else:
+            print(f"{RED}Pull failed:{RESET} {err}")
+            print(f"{YELLOW}Tip:{RESET} Run {NV_LIME}/update --force{RESET} (or {NV_LIME}nvchat --update --force{RESET}) to sync with {upstream}.")
+            return False, err
 
     for exe in (REPO_DIR / "nvchat", REPO_DIR / "install.sh"):
         if exe.exists():
@@ -108,4 +114,3 @@ def run_update(force: bool = False) -> tuple[bool, str]:
     new_sha = _git(["rev-parse", "--short", "HEAD"]).stdout.strip()
     print(f"{NV_GREEN}✓ Updated nvchat to {new_sha}{RESET}")
     return True, new_sha
-    
