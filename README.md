@@ -56,7 +56,5 @@ rm -f ~/.local/bin/nvchat
 rm -rf ~/nvchat ~/.local/share/nvchat ~/.config/nvchat /tmp/nvchat_sessions /tmp/nvchat_screens
 ```
 
-## Showcase
-
-*Showcase video soon*
-AI is being actively used for this Project. This Project is like 20% Ai 
+## Notice
+Before u come at me and tell me that this is all Ai made, no this not all Ai-made. Ai has been used for scripts that needed to be fixed and also for new Updates. 30-40% of this Project is vibecoded 
